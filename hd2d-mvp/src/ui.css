@@ -193,7 +193,7 @@ body:not(.phone) .rulers { flex: 0 1 calc(var(--rows, 1) * 312px - 12px); min-he
 .ruler.on::after { content: '✓'; position: absolute; top: 8px; right: 8px; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font: 900 15px/1 var(--serif); color: #1a1009; background: #ffd890; box-shadow: 0 0 0 2px #1a120c, 0 0 14px #ffb34a; }
 .ruler.on[data-seat]::after { content: attr(data-seat); width: auto; min-width: 26px; padding: 0 7px; border-radius: 999px; font: 800 13px/22px var(--serif); letter-spacing: .5px; }
 .setup-modes, .setup-mp { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; align-items: center; }
-.setup-modes .btn.on, .setup-mp .btn.on { border-color: #ffd890; background: linear-gradient(180deg, #5a3818, #351f0c); color: #fff3d6; box-shadow: 0 0 14px rgba(255, 179, 74, .35); }
+.setup-modes .btn.on, .setup-mp .btn.on, .mp-pills .btn.on { border-color: #ffd890; background: linear-gradient(180deg, #5a3818, #351f0c); color: #fff3d6; box-shadow: 0 0 14px rgba(255, 179, 74, .35); }
 .handoff-curtain { position: fixed; inset: 0; z-index: 9200; display: flex; align-items: center; justify-content: center; padding: 24px; background: radial-gradient(ellipse at center, rgba(24, 16, 10, .96), rgba(8, 6, 5, .99)); backdrop-filter: blur(10px); }
 .handoff-card { max-width: 460px; width: 100%; padding: 28px 32px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 12px; border-top: 4px solid var(--c, #ffd890); box-shadow: 0 24px 64px rgba(0, 0, 0, .85); }
 .handoff-card .handoff-seat { display: inline-block; padding: 2px 12px; border-radius: 999px; background: var(--c, #c8402f); color: #fff; font: 700 13px/20px var(--serif); letter-spacing: 1px; }
