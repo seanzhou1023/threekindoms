@@ -45,26 +45,21 @@ contextBridge.exposeInMainWorld('desktop', {
   lanIps: () => ipcRenderer.invoke('mp:lan-ips'),
   startLanRelay: (port = 8678) => ipcRenderer.invoke('mp:lan-start', port),
   stopLanRelay: () => ipcRenderer.invoke('mp:lan-stop'),
-  openRoomSocket: (url) => {
+  // A LAN ws:// socket opened by main.js for the page. contextBridge copies a returned object, so setters on it would never
+  // reach this side (a guest's join waited for an open that was never passed on, 2026-12-06): the page gives one callback,
+  // onEvent(kind, payload) with kind 'open' | 'message' | 'error' | 'close', and gets back plain send / close functions.
+  openRoomSocket: (url, onEvent) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    let state = 0, onopen = null, onmessage = null, onclose = null, onerror = null;
     const listener = (_e, sid, kind, payload) => {
       if (sid !== id) return;
-      if (kind === 'open') { state = 1; onopen?.(); }
-      else if (kind === 'message') onmessage?.(payload);
-      else if (kind === 'error') onerror?.(new Error('socket error'));
-      else if (kind === 'close') { state = 3; ipcRenderer.removeListener('mp:ws-event', listener); onclose?.(); }
+      if (kind === 'close') ipcRenderer.removeListener('mp:ws-event', listener);
+      try { onEvent(kind, payload); } catch { /* the page's handler */ }
     };
     ipcRenderer.on('mp:ws-event', listener);
     ipcRenderer.send('mp:ws-open', id, String(url));
     return {
-      send: (data) => { if (state === 1) ipcRenderer.send('mp:ws-send', id, String(data)); },
-      close: () => { state = 3; ipcRenderer.send('mp:ws-close', id); },
-      get readyState() { return state; },
-      set onopen(fn) { onopen = fn; },
-      set onmessage(fn) { onmessage = fn; },
-      set onclose(fn) { onclose = fn; },
-      set onerror(fn) { onerror = fn; },
+      send: (data) => ipcRenderer.send('mp:ws-send', id, String(data)),
+      close: () => ipcRenderer.send('mp:ws-close', id),
     };
   },
 });

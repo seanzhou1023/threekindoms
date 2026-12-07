@@ -26,24 +26,28 @@ test('2-browser online room lobby, strict fog/seed redaction, parallel 布阵, o
 
   await Promise.all([skipIntro(hostPage), skipIntro(guestPage)]);
 
-  // Host opens 联机对战 -> creates room on local WS relay
+  // Host opens 联机对战 -> 局域网直连 on the local WS relay (the browser build names its relay; no room code is shown)
   await hostPage.locator('button', { hasText: '联机对战' }).click();
-  await hostPage.locator('.mp-pills .btn', { hasText: '仅局域网' }).click();
+  await hostPage.locator('.mp-pills .btn', { hasText: '局域网直连' }).click();
+  assert.equal(await hostPage.locator('.mp-pills .btn.on').innerText(), '局域网直连', 'the chosen mode is highlighted');
+  assert.equal(await hostPage.locator('.mp-code-input').count(), 0, 'the host is never asked for a room code');
   await hostPage.locator('.mp-ws-input').fill(wsUrl);
   await hostPage.locator('.mp-go-btn', { hasText: '创建房间' }).click();
 
-  await hostPage.locator('.mp-room-code').waitFor({ timeout: 20000 });
-  const roomCode = (await hostPage.locator('.mp-room-code').innerText()).trim();
-  assert.ok(roomCode.length >= 6, `expected 6-char room code, got: ${roomCode}`);
+  await hostPage.locator('.mp-lan-url').waitFor({ timeout: 20000 });
+  assert.equal(await hostPage.locator('.mp-room-code').count(), 0, 'a LAN room shows its address, not a room code');
+  const roomCode = await hostPage.locator('.mp-lobby').getAttribute('data-room');
+  assert.ok(roomCode?.length >= 6, `expected 6-char room code, got: ${roomCode}`);
 
-  // Guest opens 联机对战 -> joins with roomCode + wsUrl
+  // Guest opens 联机对战 -> joins by the host's address alone (no room code field in LAN mode)
   await guestPage.locator('button', { hasText: '联机对战' }).click();
   await guestPage.locator('.setup-modes .btn', { hasText: '加入房间' }).click();
-  await guestPage.locator('.mp-code-input').fill(roomCode);
+  await guestPage.locator('.mp-pills .btn', { hasText: '局域网直连' }).click();
+  assert.equal(await guestPage.locator('.mp-code-input').count(), 0, 'LAN join asks for the address only');
   await guestPage.locator('.mp-ws-input').fill(wsUrl);
   await guestPage.locator('.mp-go-btn', { hasText: '加入房间' }).click();
 
-  await guestPage.locator('.mp-room-code').waitFor({ timeout: 20000 });
+  await guestPage.locator('.mp-room-head').waitFor({ timeout: 20000 });
 
   // Claim 刘备 (4) on Host, 曹操 (1) on Guest, and start campaign! The lobby redraws on every LOBBY_STATE, so each claim is
   // made by faction id and waited for before the next.
