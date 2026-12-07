@@ -56,18 +56,18 @@ export function charityRun(g, cid, gold, rice, n) {
   if (n === 1) return one;
   return { ok: true, books: done, gain, msg: `统治度 +${gain}（${done} 次${stop ? `，${stop.msg}，其余未执行` : ''}）` };
 }
-// The same rumour n times; one that fails does not stop the run, a target at 忠诚 0 does.
-export function sowRun(g, actor, id, n) {
-  const before = g.officers[id].loyalty; let done = 0, hit = 0, one = null;
+// The same rumour n times; one that fails does not stop the run, a target at 忠诚 0 does (unless loyalty is masked by fog).
+export function sowRun(g, actor, id, n, { maskLoyalty = false } = {}) {
+  const before = g.officers[id].loyalty; let done = 0, hit = 0, one = null, gain = 0;
   for (let i = 0; i < n; i++) {
-    if (done && g.officers[id].loyalty <= 0) break;
-    const r = sow(g, actor, id); if (!r.ok) { if (!done) return r; break; }
-    one ??= r; done++; if (!r.failed) hit++;
+    if (!maskLoyalty && done && g.officers[id].loyalty <= 0) break;
+    const r = sow(g, actor, id, { maskLoyalty }); if (!r.ok) { if (!done) return r; break; }
+    one ??= r; done++; if (!r.failed) { hit++; gain += r.gain ?? 0; }
   }
   if (n === 1) return one;
-  const now = g.officers[id].loyalty, left = done < n ? `，${name(id)}忠诚已为0，其余未执行` : '';
+  const now = g.officers[id].loyalty, left = !maskLoyalty && done < n ? `，${name(id)}忠诚已为0，其余未执行` : '';
   return hit
-    ? { ok: true, books: done, gain: before - now, msg: `离间${name(id)} ${done} 次，成功 ${hit} 次：忠诚 −${before - now}（现${now}）${left}` }
+    ? { ok: true, books: done, gain: maskLoyalty ? gain : before - now, msg: `离间${name(id)} ${done} 次，成功 ${hit} 次：忠诚 −${maskLoyalty ? gain : before - now}${maskLoyalty ? '' : `（现${now}）`}${left}` }
     : { ok: true, books: done, failed: true, msg: `离间${name(id)} ${done} 次，均失败` };
 }
 // Until he comes over, at most n times.

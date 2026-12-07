@@ -539,7 +539,7 @@ async function incite(g, f, r, io) {
   if (r(100) >= th) return;
   const loss = Math.floor(g.officers[actor].int / 20) + r(7) + 1;
   g.officers[id].loyalty = Math.max(0, g.officers[id].loyalty - loss);
-  await io.event({ type: 'aiIncite', faction: f, actor, id, loss, reporter: informant(g, city.faction) });
+  await io.event({ type: 'aiIncite', faction: f, target: city.faction, city: city.id, actor, id, loss, reporter: informant(g, city.faction) });
 }
 async function recruit(g, f, r, io) {
   const dest = citiesOf(g, f).filter((c) => c.officers.length < 10).sort((a, b) => a.officers.length - b.officers.length)[0];
@@ -569,7 +569,7 @@ async function ally(g, f, r, io) {
   const gold = r(100) < 50, amount = (3 * tc + 7) * (gold ? 4 : 6), kind = gold ? 'gold' : 'rice';
   const home = officerCity(g, fac.ruler);
   if (!home || home[kind] < amount) return;
-  const accepted = g.factions[target].ai ? true : await io.allianceOffer(f, kind, amount & 255);
+  const accepted = g.factions[target].ai ? true : await io.allianceOffer(f, kind, amount & 255, target);
   if (!accepted) return;
   const paid = amount & 255; // only the low byte is transferred (原版缺陷)
   home[kind] -= paid; const dst = officerCity(g, g.factions[target].ruler); if (dst) dst[kind] = Math.min(9999, dst[kind] + paid);

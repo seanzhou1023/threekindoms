@@ -52,7 +52,7 @@ export class Tactical {
     if (!this.isHuman('a')) this.side.a.formation = r(4);
     if (!this.isHuman('d')) this.side.d.formation = r(4);
   }
-  isHuman(s) { return this.human === s; }
+  isHuman(s) { return this.human === 'both' ? (s === 'a' || s === 'd') : this.human === s; }
   // Squads: k=ceil(N/100), even split, infantry→archers→cavalry by level × war band (S02/S03).
   deploy() {
     const D = data();
@@ -146,10 +146,10 @@ export class Tactical {
       const mine = this.fielded(s), foe = this.fielded(s === 'a' ? 'd' : 'a');
       if (mine < 200 && foe > mine + 400 && this.r(100) < [30, 40, 45][this.g.level]) { this.side[s].withdraw = true; ev.withdraw = s; }
     }
-    // effect counters tick down at the round end; 士气 restores F when it lapses
+    // effect counters tick down at the round end; 士气向上 / 士气下降 restores baseF when neither remains
     for (const S of Object.values(this.side)) for (const [k, v] of Object.entries(S.fx)) {
       if (v > 0) S.fx[k] = v - 1;
-      if (k === 'morale' && S.fx[k] === 0 && S.baseF != null) { S.F = S.baseF; S.baseF = null; }
+      if ((k === 'morale' || k === 'demoralize') && S.fx[k] === 0 && !S.fx.morale && !S.fx.demoralize && S.baseF != null) { S.F = S.baseF; S.baseF = null; }
     }
     this.round++;
     if (this.round > 30) { this.over = { why: 'time' }; return ev; }
@@ -250,7 +250,7 @@ export class Tactical {
   // ---------- Tactics (S14–S18; AI order 2.8) ----------
   // The original lets no tactic through while one of the side's own runs (AAF0), and aiTactic keeps to that by asking
   // without an id. The player's 爆炎, an instant blow with no duration, may be thrown over a running effect (devblog #131).
-  canTactic(s, id) { const S = this.side[s]; return (id === 'blast' || !Object.values(S.fx).some((v) => v > 0)) && !S.usedThisRound; }
+  canTactic(s, id) { const S = this.side[s]; return (id === 'blast' || !['bind', 'xbow', 'fire', 'morale'].some((k) => S.fx[k] > 0)) && !S.usedThisRound; }
   tactic(s, id) {
     const S = this.side[s], F = S.foe, T = TACTICS.find((t) => t.id === id), r = this.r;
     if (!T || S.tp < T.cost || !this.canTactic(s, id)) return { type: 'tactic', side: s, id, ok: false, msg: '无法使用' };
@@ -260,12 +260,16 @@ export class Tactical {
       case 'bind': ev.ok = !!(r(256) & 1); if (ev.ok) S.fx.bind = 4; break;
       case 'xbow': S.fx.xbow = 3; break;
       case 'fire': S.fx.fire = 3; break;
-      case 'morale': S.fx.morale = 4; S.baseF = S.F; S.F += 5 + r(5); break;
+      case 'morale': S.fx.demoralize = 0; S.baseF ??= S.F; S.F = S.baseF + 5 + r(5); S.fx.morale = 4; break;
       case 'taunt': {
         if (s === 'a' && this.castleDef) { ev.ok = false; break; }
         const p = 32 + 2 * Math.max(0, S.o.level - F.o.level) - Math.floor(F.o.int / 10);
         ev.ok = r(100) < p;
-        if (ev.ok) { ev.duel = true; return Object.assign(ev, this.startDuel(s)); }
+        if (ev.ok) {
+          const fs = s === 'a' ? 'd' : 'a';
+          if (this.isHuman(fs)) { ev.ask = true; this.awaitTaunt = s; break; }
+          ev.duel = true; return Object.assign(ev, this.startDuel(s));
+        }
         break;
       }
       case 'blast': {
@@ -293,6 +297,7 @@ export class Tactical {
   effects(s) {
     const S = this.side[s], F = S.foe, out = [];
     if (F.fx.bind > 0 && !this.untold(F.key, 'bind')) out.push({ id: 'bind', n: F.fx.bind, on: 'gen', bad: true });
+    if (S.fx.demoralize > 0 && !this.untold(s, 'demoralize')) out.push({ id: 'demoralize', n: S.fx.demoralize, on: 'all', bad: true });
     for (const [id, on] of [['xbow', 'arc'], ['fire', 'arc'], ['morale', 'all']]) if (S.fx[id] > 0 && !this.untold(s, id)) out.push({ id, n: S.fx[id], on });
     return out;
   }
@@ -382,7 +387,17 @@ export class Tactical {
   answerTaunt(accept) {
     const s = this.awaitTaunt; if (!s) return null; // already answered
     this.awaitTaunt = null;
-    return accept ? this.startDuel(s) : { type: 'refuse', side: s };
+    if (accept) return this.startDuel(s);
+    const fs = s === 'a' ? 'd' : 'a', F = this.side[fs];
+    // PvP rule: a human general refusing another human's successful 挑发 suffers 士气下降 (mirror inverse of 士气向上).
+    if (this.isHuman(s) && this.isHuman(fs)) {
+      F.fx.morale = 0; F.baseF ??= F.F;
+      const drop = 5 + this.r(5);
+      F.F = Math.max(1, F.baseF - drop);
+      F.fx.demoralize = 4;
+      return { type: 'refuse', side: s, demoralized: fs, drop };
+    }
+    return { type: 'refuse', side: s };
   }
   // One standing order for every troop type at once (the console's 全军待机 / 全军包围 / 全军撤退).
   commandAll(s, c) { if (!(c in COMMANDS)) throw new Error(`unknown command ${c}`); for (const k of KINDS) this.side[s].cmd[k] = c; }

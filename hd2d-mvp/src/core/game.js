@@ -95,8 +95,10 @@ export function rng(g) {
 }
 
 // ---------- New game ----------
-export function newGame(playerFaction, level, seed = (Date.now() ^ (Math.random() * 1e9)) >>> 0) {
-  const g = { version: 1, level, player: playerFaction, year: 189, month: 0, seed, turnIdx: -1, monthDone: false, current: null, books: 0, over: null };
+export function newGame(playerFaction, level, seed = (Date.now() ^ (Math.random() * 1e9)) >>> 0, opts = {}) {
+  const players = Array.isArray(playerFaction) ? [...new Set(playerFaction)] : Array.isArray(opts?.players) ? [...new Set(opts.players)] : [playerFaction];
+  const primary = players[0];
+  const g = { version: 1, level, player: primary, year: 189, month: 0, seed, turnIdx: -1, monthDone: false, current: null, books: 0, over: null };
   const r = rng(g);
   g.order = r(5); // 新游戏随机0–4 (5.2)
   g.cities = D.cities.map((c) => ({
@@ -108,10 +110,29 @@ export function newGame(playerFaction, level, seed = (Date.now() ^ (Math.random(
     weapon: o.weapon, armor: o.armor, level: o.level, army: o.army, status: o.appear === 'initial' ? SERVING : UNAPPEARED, loc: o.city,
   }));
   const n = D.factions.length; // 7, or with a pack's factions their last number + 1 (NONE's slot stays empty: core/pack.js)
-  g.factions = D.factions.map((f) => ({ id: f.id, ruler: f.ruler, city: f.ruler == null ? null : D.officers[f.ruler].city, ai: f.id !== playerFaction, alliance: new Array(n).fill(0) }));
+  g.factions = D.factions.map((f) => ({ id: f.id, ruler: f.ruler, city: f.ruler == null ? null : D.officers[f.ruler].city, ai: !players.includes(f.id), alliance: new Array(n).fill(0) }));
   g.aiCursor = new Array(n).fill(0);
   if (D.pack) g.pack = { id: D.pack.id, version: D.pack.version };
+  if (players.length > 1 || opts?.mode) {
+    g.mode = opts.mode ?? 'hotseat';
+    g.players = players;
+    g.seats = opts.seats ?? Object.fromEntries(players.map((f, i) => [f, { seat: i + 1, name: `${i + 1}P`, pad: null }]));
+    g.rules = { preset: 'competitive', fogOfWar: 'strict', victory: 'unify', ...(opts.rules ?? {}) };
+    g.scoutedBy = {}; g.searchedBy = {}; g.visitsBy = {}; g.digests = {};
+  }
   return g;
+}
+
+export const isHuman = (g, f) => !!g?.factions?.[f] && !g.factions[f].ai;
+export const humanFactions = (g) => (g?.factions ?? []).filter((f) => !f.ai).map((f) => f.id);
+export const aliveHumans = (g) => (g?.factions ?? []).filter((f) => !f.ai && f.ruler != null).map((f) => f.id);
+export const isMultiplayer = (g) => (g?.players?.length ?? 0) > 1 || humanFactions(g).length > 1 || g?.mode === 'hotseat' || g?.mode === 'online';
+export function syncPrimaryPlayer(g) {
+  if (!g?.factions) return;
+  if (g.factions[g.player]?.ruler == null || g.factions[g.player]?.ai) {
+    const live = aliveHumans(g);
+    if (live.length) g.player = live[0];
+  }
 }
 
 // The original's ruler-select 秘技 (hold START, ↑↓←→ ×3 at 「クンシュを えらんでください」, before A):
@@ -119,8 +140,11 @@ export function newGame(playerFaction, level, seed = (Date.now() ^ (Math.random(
 // (research/player-commands-evidence.md): 金/米/人口/土地/后备兵 9999, 产业 999, 防灾/统治/宝 99.
 // Officers and the faction's other cities are untouched; 土地 9999 is above the 999 development cap.
 export function maxRulerCity(g) {
-  const c = g.cities[g.factions[g.player].city];
-  Object.assign(c, { gold: 9999, rice: 9999, pop: 9999, land: 9999, reserve: 9999, industry: 999, disaster: 99, gov: 99, treasure: 99 });
+  const targets = humanFactions(g);
+  for (const f of (targets.length ? targets : [g.player])) {
+    const cid = g.factions[f]?.city;
+    if (cid != null && g.cities[cid]) Object.assign(g.cities[cid], { gold: 9999, rice: 9999, pop: 9999, land: 9999, reserve: 9999, industry: 999, disaster: 99, gov: 99, treasure: 99 });
+  }
   g.cheat = true;
   return g;
 }
@@ -141,7 +165,18 @@ export const factionName = (g, f) => {
   const who = g.factions[f].ruler ?? g.factions[f].fallen;
   return who != null ? name(who) : D.factions[f].name;
 };
-export const troopsOf = (g, c) => c.officers.reduce((a, id) => a + g.officers[id].soldiers, 0);
+export const troopsOf = (g, c) => c.officers.reduce((a, id) => a + (g.officers[id]?.soldiers ?? 0), 0);
+// Whether faction `f` currently has fresh intel on `cid` (own city, neutral city, co-op human ally, or scouted within 3 months).
+export function cityKnown(g, f, cid) {
+  const c = g?.cities?.[cid];
+  if (!c) return false;
+  if (c.faction === f || c.faction === NONE) return true;
+  if (f == null) return false;
+  if (isMultiplayer(g) && g.rules?.preset === 'coop' && isHuman(g, c.faction)) return true;
+  const now = g.year * 12 + g.month;
+  const at = isMultiplayer(g) ? (g.scoutedBy?.[f]?.[cid] ?? -1) : (g.scouted?.[cid] ?? -1);
+  return at >= now - 3;
+}
 // The table ends at 30 cities (13 books); a pack's realm past that keeps the last entry.
 export const books = (g, f) => D.rules.books[Math.min(citiesOf(g, f).length, D.rules.books.length - 1)];
 
@@ -389,21 +424,24 @@ export function talentCount(g) {
   const otherRulers = new Set(g.factions.filter((f) => f.id !== g.current).map((f) => f.ruler));
   return g.officers.filter((o) => o.status !== DEAD && !otherRulers.has(o.id)).length;
 }
-export function unificationParts(g) {
-  const ruler = g.factions[g.player].ruler;
+export function unificationParts(g, f = g.over?.winner ?? g.player) {
+  const ruler = g.factions[f]?.ruler;
   let n = 0, loy = 0, gov = 0;
   for (const c of g.cities) { gov += c.gov; for (const id of c.officers) if (id !== ruler) { n++; loy += g.officers[id].loyalty; } }
   return { officers: n, loyalty: n ? Math.floor(loy / n) : 0, talent: Math.floor((n * 100) / 130), gov: Math.floor(gov / g.cities.length) };
 }
-export function unificationScore(g) {
-  const { loyalty, talent, gov } = unificationParts(g);
+export function unificationScore(g, f = g.over?.winner ?? g.player) {
+  const { loyalty, talent, gov } = unificationParts(g, f);
   return Math.floor((loyalty + talent + gov) / 3);
 }
 // Who congratulates the ruler: the realm's sharpest mind, the later city and slot on a tie, as the original's scan at
 // bank 26 $C626 (research/endings-two-player-evidence.md §2), which does not leave out the ruler.
-export function evaluator(g) {
-  let best = g.factions[g.player].ruler, top = -1;
-  for (const c of g.cities) for (const id of c.officers) if (g.officers[id].int >= top) { top = g.officers[id].int; best = id; }
+export function evaluator(g, f = g.over?.winner ?? g.player) {
+  let best = g.factions[f]?.ruler ?? null, top = -1;
+  for (const c of g.cities) {
+    if (g.over?.lastHuman && c.faction !== f) continue;
+    for (const id of c.officers) if (g.officers[id].int >= top) { top = g.officers[id].int; best = id; }
+  }
   return best;
 }
 
@@ -413,9 +451,41 @@ export async function run(g, io) {
   while (!g.over) {
     // Unification is judged before the turn can rotate: a war won with the last command book must not
     // roll into next month's deaths and successions first (the original checks at the command entry).
-    if (citiesOf(g, g.player).length === g.cities.length) { g.over = { type: 'unify', score: unificationScore(g) }; await io.event({ type: 'unify', score: g.over.score }); return; }
+    const unifier = g.factions.find((f) => !f.ai && f.ruler != null && citiesOf(g, f.id).length === g.cities.length);
+    if (unifier) {
+      const score = unificationScore(g, unifier.id);
+      g.over = isMultiplayer(g) ? { type: 'unify', winner: unifier.id, score } : { type: 'unify', score };
+      await io.event({ type: 'unify', faction: unifier.id, score });
+      return;
+    }
+    if (g.rules?.victory === 'lastHuman' && isMultiplayer(g)) {
+      const live = aliveHumans(g);
+      if (live.length === 1 && (g.players?.length ?? 0) > 1) {
+        const w = live[0], score = unificationScore(g, w);
+        g.over = { type: 'unify', winner: w, score, lastHuman: true };
+        await io.event({ type: 'unify', faction: w, score, lastHuman: true });
+        return;
+      }
+    }
     if (g.current == null || g.books <= 0 || g.endTurn) { g.endTurn = false; await rotate(g, io); continue; }
     await io.playerTurn(g.current);
+  }
+}
+
+async function handleFactionFall(g, io, f) {
+  destroyFaction(g, f);
+  syncPrimaryPlayer(g);
+  await io.event({ type: 'fall', faction: f });
+  if (!g.factions[f].ai) {
+    const live = aliveHumans(g);
+    if (!live.length) {
+      g.over = isMultiplayer(g) ? { type: 'gameover', faction: f } : { type: 'gameover' };
+      await io.event({ type: 'gameover', faction: f });
+    } else if (g.rules?.victory === 'lastHuman' && (g.players?.length ?? 0) > 1 && live.length === 1) {
+      const w = live[0], score = unificationScore(g, w);
+      g.over = { type: 'unify', winner: w, score, lastHuman: true };
+      await io.event({ type: 'unify', faction: w, score, lastHuman: true });
+    }
   }
 }
 
@@ -432,11 +502,7 @@ export async function checkFactions(g, io, adrift = []) {
       if (g.officers[ruler].status === RONIN) g.officers[ruler].status = DEAD; // a ruler with nowhere to go is lost
       if (!(await succession(g, io, f, ruler, taken))) continue;
     }
-    if (!citiesOf(g, f).length) {
-      destroyFaction(g, f);
-      await io.event({ type: 'fall', faction: f });
-      if (f === g.player) { g.over = { type: 'gameover' }; await io.event({ type: 'gameover' }); }
-    }
+    if (!citiesOf(g, f).length) await handleFactionFall(g, io, f);
   }
 }
 
@@ -483,9 +549,7 @@ export async function succession(g, io, f, oldRuler, captured = false) {
   if (captured) { rulerFirst(g, officerCity(g, oldRuler)); if (!(g.preferLost ||= []).includes(f)) g.preferLost.push(f); } // 心向 lapses (preferLost)
   const cands = heirCandidates(g, f);
   if (!cands.length) {
-    destroyFaction(g, f);
-    await io.event({ type: 'fall', faction: f });
-    if (f === g.player) { g.over = { type: 'gameover' }; await io.event({ type: 'gameover' }); }
+    await handleFactionFall(g, io, f);
     return false;
   }
   const heir = g.factions[f].ai ? autoHeir(g, f) : await io.chooseHeir(f, cands, captured ? 'captured' : 'dead');
@@ -676,6 +740,7 @@ export function buyEquip(g, cid, id, eq) {
 // (g.visits, by officer, kept in the record), whatever it turns up; the third brings him in, whoever he favours.
 const band = (v) => (v <= 40 ? 40 : v <= 80 ? 80 : 99);
 export const SANGU_VISITS = 3;
+export const visitsOf = (g, f, id) => (isMultiplayer(g) ? g.visitsBy?.[f]?.[id] ?? g.visits?.[id] ?? 0 : g.visits?.[id] ?? 0);
 export function search(g, cid, executor) {
   const c = g.cities[cid], o = g.officers[executor], r = rng(g);
   const n = Math.min(10, c.officers.length);
@@ -683,7 +748,7 @@ export function search(g, cid, executor) {
   const full = c.officers.length >= 10;
   const head = g.sangu && !full ? queueHead(g, searchQueue(cid)) : null;
   if (head?.ready) {
-    const v = g.visits ||= {};
+    const v = isMultiplayer(g) ? ((g.visitsBy ||= {})[c.faction] ||= {}) : (g.visits ||= {});
     v[head.id] = (v[head.id] || 0) + 1;
     if (v[head.id] >= SANGU_VISITS) { join(g, cid, head.id); return { ok: true, msg: `${name(head.id)} 感于三顾之诚，愿意出仕`, joined: head.id }; }
   }
@@ -725,6 +790,7 @@ export function hire(g, cid, id, price) {
 function join(g, cid, id) {
   const c = g.cities[cid], o = g.officers[id];
   if (g.visits) delete g.visits[id];
+  if (g.visitsBy) for (const m of Object.values(g.visitsBy)) if (m) delete m[id];
   if (o.status === RONIN) o.loyalty = recruitLoyalty(g.officers[g.factions[c.faction].ruler].virtue, o.loyalty);
   o.status = SERVING; c.officers.push(id);
 }
@@ -946,7 +1012,7 @@ export function lure(g, cid, actor, id) {
   c.officers.push(id); o.loyalty = recruitLoyalty(g.officers[g.factions[c.faction].ruler].virtue, o.loyalty);
   return { ok: true, msg: `${name(id)}接受诱纳，加入我军`, joined: id };
 }
-export function sow(g, actor, id) {
+export function sow(g, actor, id, { maskLoyalty = false } = {}) {
   const r = rng(g), a = g.officers[actor], o = g.officers[id];
   if (isRuler(g, id)) return { ok: false, msg: '无法离间君主' };
   const p = Math.floor((((a.int + a.virtue) & 255) * Math.max(98 - o.loyalty, 0)) / 100);
@@ -954,5 +1020,5 @@ export function sow(g, actor, id) {
   const loss = Math.floor(a.int / 20) + (r(256) & 3);
   if (!loss) return { ok: true, msg: `离间${name(id)}失败`, failed: true };
   o.loyalty = Math.max(0, o.loyalty - loss);
-  return { ok: true, gain: loss, msg: `${name(id)}忠诚 −${loss}（现${o.loyalty}）` };
+  return { ok: true, gain: loss, msg: `${name(id)}忠诚 −${loss}${maskLoyalty ? '' : `（现${o.loyalty}）`}` };
 }

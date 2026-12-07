@@ -364,7 +364,7 @@ export function createTacticalView(T, sprites) {
   }
   // The tactic badges on a unit's tag (暴力倾向@devblog, 2026-11-13): one character over the troop chip for each effect that
   // works on it (core/tactical.js effects()), a hindrance in red; the general's 咒缚 carries the rounds left.
-  const FX_CHAR = { bind: '缚', xbow: '弩', fire: '火', morale: '气' };
+  const FX_CHAR = { bind: '缚', demoralize: '丧', xbow: '弩', fire: '火', morale: '气' };
   const badges = (u) => { const l = battle.effects(u.side).filter((e) => e.on === 'all' || e.on === u.kind);
     return l.length ? `<span class="fxs">${l.map((e) => `<b class="fx-${e.id}${e.bad ? ' bad' : ''}"${e.bad ? ` data-n="${e.n}"` : ''}>${FX_CHAR[e.id]}</b>`).join('')}</span>` : ''; };
   // Every tag again: a tactic took, a round ended (the counters tick down) or a 单挑 is over.
@@ -375,7 +375,7 @@ export function createTacticalView(T, sprites) {
     if (u.kind === 'gen') {
       // his 体力 with the capture gate on the bar; under it the bar turns gold (可擒 / 危)
       const gate = battle.captureGate(u.side), low = gate != null && S.hp < gate, hp = Math.max(0, S.hp);
-      v.el.innerHTML = `<i class="sb${low ? ' low' : ''}" style="--w:${hp}%;${gate != null ? `--gate:${gate}%` : ''}" data-n="${hp}${low ? (u.side === battle.human ? ' 危' : ' 可擒') : ''}">${gate != null ? '<u></u>' : ''}${badges(u)}</i>`;
+      v.el.innerHTML = `<i class="sb${low ? ' low' : ''}" style="--w:${hp}%;${gate != null ? `--gate:${gate}%` : ''}" data-n="${hp}${low ? (battle.human === u.side ? ' 危' : ' 可擒') : ''}">${gate != null ? '<u></u>' : ''}${badges(u)}</i>`;
       return;
     }
     // A squad holds at most 100 men (core/tactical.js splits ceil(N/100) ways), so the bar is out of 100.
@@ -687,6 +687,7 @@ export function createTacticalView(T, sprites) {
       for (const b of billboards) b.rotation.y = cam.yaw;
       set?.children.forEach((m) => { if (m.userData.flag) m.rotation.y = Math.sin(time * 2 + m.position.z) * 0.25; m.userData.tick?.(time); });
     },
+    retag,
     focusPoint() { return focus.at; },
     // Phone: the picture comes in close on the fighting (update, above), and the sharp zone is a share of the focus distance, so at
     // that distance it no longer reached from the front rank to the rear and the men themselves were blurred. There the zone is

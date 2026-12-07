@@ -81,6 +81,7 @@ export function createPad({ onButton, onDir, onLook, onFrame, onActivate, onMous
   let confirm = store.get(CONFIRM_KEY); // 'south' | 'east' | null (null: by the pad's family)
   let face = store.get(FACE_KEY); // a labelled pad's A: 'east' (Nintendo print) | 'south' | null (null: NINTENDO_LABELLED)
   let labelledPad = null; // the newest pad's id when it is a labelled one
+  let seatPad = null; // null: merge all connected pads; 0..3: prefer that gamepad index for the active multiplayer seat
   const faceEast = (id) => (face ? face === 'east' : NINTENDO_LABELLED.test(id));
   // A labelled pad printed the Nintendo way, put back by place: A (0, on the right) ↔ B (1, at the bottom), X (2, on top) ↔ Y (3, on the left).
   const SWAP = [1, 0, 3, 2];
@@ -107,8 +108,10 @@ export function createPad({ onButton, onDir, onLook, onFrame, onActivate, onMous
   const nameOf = (i) => { const n = STD[i]; if (!east()) return n; return n === 'a' ? 'b' : n === 'b' ? 'a' : n; };
 
   function read() {
-    const pads = [...(navigator.getGamepads?.() ?? [])].filter((p) => p && p.connected && usable(p));
-    if (!pads.length) return null;
+    const allPads = [...(navigator.getGamepads?.() ?? [])].filter((p) => p && p.connected && usable(p));
+    if (!allPads.length) return null;
+    const pinned = seatPad != null ? allPads.filter((p) => p.index === seatPad) : [];
+    const pads = pinned.length ? pinned : allPads;
     // Every pad at once: the newest one names the family.
     const p = pads.reduce((a, b) => (b.timestamp > a.timestamp ? b : a));
     labelledPad = labelled(p) ? p.id : null;
@@ -172,6 +175,13 @@ export function createPad({ onButton, onDir, onLook, onFrame, onActivate, onMous
     get active() { return active && body.dataset.input === 'pad'; },
     get seen() { return seen; },
     get family() { return family; },
+    connectedCount() { return [...(navigator.getGamepads?.() ?? [])].filter((p) => p && p.connected && usable(p)).length; },
+    setSeatPad(idx) {
+      const next = Number.isInteger(idx) ? idx : null;
+      if (next === seatPad) return;
+      seatPad = next;
+      settle = true;
+    },
     // 确定键: 'south' (bottom) or 'east' (right); the default follows the pad.
     get confirm() { return east() ? 'east' : 'south'; },
     setConfirm(v) {

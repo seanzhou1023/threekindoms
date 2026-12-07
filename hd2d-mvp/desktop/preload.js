@@ -41,6 +41,32 @@ contextBridge.exposeInMainWorld('desktop', {
     openDownloadPage: () => ipcRenderer.send('updater:open-download-page'),
     onEvent: (f) => { ipcRenderer.on('updater:event', (_e, st) => f(st)); },
   },
+  // 联机对战 LAN 桥接与内建中继 ([P0-6]): allows app://game to host or join unencrypted LAN ws:// rooms.
+  lanIps: () => ipcRenderer.invoke('mp:lan-ips'),
+  startLanRelay: (port = 8678) => ipcRenderer.invoke('mp:lan-start', port),
+  stopLanRelay: () => ipcRenderer.invoke('mp:lan-stop'),
+  openRoomSocket: (url) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let state = 0, onopen = null, onmessage = null, onclose = null, onerror = null;
+    const listener = (_e, sid, kind, payload) => {
+      if (sid !== id) return;
+      if (kind === 'open') { state = 1; onopen?.(); }
+      else if (kind === 'message') onmessage?.(payload);
+      else if (kind === 'error') onerror?.(new Error('socket error'));
+      else if (kind === 'close') { state = 3; ipcRenderer.removeListener('mp:ws-event', listener); onclose?.(); }
+    };
+    ipcRenderer.on('mp:ws-event', listener);
+    ipcRenderer.send('mp:ws-open', id, String(url));
+    return {
+      send: (data) => { if (state === 1) ipcRenderer.send('mp:ws-send', id, String(data)); },
+      close: () => { state = 3; ipcRenderer.send('mp:ws-close', id); },
+      get readyState() { return state; },
+      set onopen(fn) { onopen = fn; },
+      set onmessage(fn) { onmessage = fn; },
+      set onclose(fn) { onclose = fn; },
+      set onerror(fn) { onerror = fn; },
+    };
+  },
 });
 
 // Each screen the game's own code shows, told once per page to main.js, whose start-up watch waits for the first (watchPage):

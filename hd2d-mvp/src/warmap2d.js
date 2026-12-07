@@ -206,12 +206,12 @@ export function flatten(war, G, blankScene) {
     goal = { x: view.x + vw / 2 - px, y: view.y + vh * 0.45 - py };
   };
   function follow(dt) {
-    const st = war.st, f = field, mine = f.units.filter((u) => u.side === f.human && !u.gone);
+    const st = war.st, f = field, ms = war.activeSide ?? f.human, mine = f.units.filter((u) => u.side === ms && !u.gone);
     if (PHONE && !opened && mine.length) { opened = true; const cx = mine.reduce((a, u) => a + u.x, 0) / mine.length, cy = mine.reduce((a, u) => a + u.y, 0) / mine.length; centreOn(cx - 0.5, cy - 0.5); }
     if (st.sel !== lastSel) { lastSel = st.sel; if (st.sel && !st.sel.gone) ensure(st.sel.x, st.sel.y); }
     const ask = st.confirm?.t ?? st.strike?.t ?? st.ask ?? null;
     if (ask !== lastAsk) { lastAsk = ask; if (ask && !ask.gone) ensure(ask.x, ask.y); }
-    for (const u of f.units) { const k = `${u.x},${u.y}`, was = stood.get(u); stood.set(u, k); if (was && was !== k && !u.gone && (f.turn !== f.human || u.side !== f.human)) ensure(u.x, u.y); }
+    for (const u of f.units) { const k = `${u.x},${u.y}`, was = stood.get(u); stood.set(u, k); if (was && was !== k && !u.gone && (f.turn !== ms || u.side !== ms)) ensure(u.x, u.y); }
     if (goal) { const k = 1 - Math.exp(-dt * 7); view.x += (goal.x - view.x) * k; view.y += (goal.y - view.y) * k; if (Math.abs(goal.x - view.x) + Math.abs(goal.y - view.y) < 1) goal = null; place(); }
   }
   layout(); addEventListener('resize', layout);

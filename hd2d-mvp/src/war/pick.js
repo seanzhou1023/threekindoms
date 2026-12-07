@@ -29,10 +29,10 @@ export function makePick(wv) {
   }
   // A cell the current mode would act on as an empty cell (a move destination or a deployment square).
   const freeTarget = (c) => c && !field.unitAt(c.x, c.y) && (wv.st.deploying ? !!wv.st.sel && wv.inRect(c.x, c.y)
-    : wv.st.cast == null && wv.st.sel?.side === human && !!wv.st.reach?.dist.has(c.x + ',' + c.y));
+    : wv.st.cast == null && wv.st.sel?.side === wv.mySide() && !!wv.st.reach?.dist.has(c.x + ',' + c.y));
   // A figure the current mode would act on: a legal 计略 target, or an enemy the selected unit can attack.
   const unitTarget = (u) => wv.st.sel && (wv.st.cast != null ? field.legal(wv.st.sel, wv.st.cast, u)
-    : u.side !== human && field.adjacentEnemies(wv.st.sel).includes(u));
+    : u.side !== wv.mySide() && field.adjacentEnemies(wv.st.sel).includes(u));
   // Who covers a cell (playtest of 2026-10-31, F04): the generals nearer the camera than the cell whose figure's
   // picture stands over the middle of it on screen (its centre, or two of the four points a quarter cell round it) while
   // they stand on another cell. A figure is about a cell tall, so one a step in front only reaches the cell's near edge
@@ -83,8 +83,8 @@ export function makePick(wv) {
     for (const u of field.alive) { if (u.gone) continue; for (let d = 0; d < 3; d++) { const x = u.x + step[0] * d, y = u.y + step[1] * d; if (inside(x, y)) want.add(`${x},${y}`); } }
     // With one of ours picked, every other cell of his reach says what stepping onto it costs him (第 3 期): the terrain's cost for
     // his arm and numbers (field.cost), which the hover told only for cells outside the reach.
-    const s = wv.st.sel, costs = new Map();
-    if (s && !s.gone && s.side === human && field.turn === human && wv.st.cast == null && wv.st.reach && !wv.st.deploying)
+    const s = wv.st.sel, ms = wv.mySide(), costs = new Map();
+    if (s && !s.gone && s.side === ms && field.turn === ms && wv.st.cast == null && wv.st.reach && !wv.st.deploying)
       for (const k of wv.st.reach.dist.keys()) if (k !== `${s.x},${s.y}` && !want.has(k)) costs.set(`c:${k}:${s.id}`, k);
     for (const [key, o] of gtags) if (!want.has(key) && !costs.has(key)) { scene.remove(o); gtags.delete(key); }
     for (const key of want) if (!gtags.has(key)) {
@@ -204,7 +204,7 @@ export function makePick(wv) {
     if (ground && !wv.view.tactical && (!freeTarget(cell) || wall) && !(cell && field.unitAt(cell.x, cell.y))) {
       // A general behind a hill shows through it as a silhouette in his side's colour (units.js xray): the silhouette is his too.
       if (!freeTarget(cell)) for (const hit of hits) { const u = hit.object.userData.unit, v = views.get(u); if (hit.distance > ground.t && v?.xray.visible && !v.fading && inside(u.x, u.y) && opaque(hit)) return { x: u.x, y: u.y, behind: true }; }
-      const c = wv.st.deploying ? (wv.st.sel ? markedBehind(ray.ray, ground.t) : null) : wv.st.cast == null && wv.st.sel?.side === human ? markedBehind(ray.ray, ground.t) : null;
+      const c = wv.st.deploying ? (wv.st.sel ? markedBehind(ray.ray, ground.t) : null) : wv.st.cast == null && wv.st.sel?.side === wv.mySide() ? markedBehind(ray.ray, ground.t) : null;
       if (c) return c;
     }
     return cell;

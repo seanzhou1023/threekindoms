@@ -210,19 +210,25 @@ export function officerRow(g, id, { on, onclick, extra } = {}) {
 const COLS = [['体', (o, d) => o.hp, (o) => `${o.hp}/${maxHp(o)}`, (o) => o.hp < maxHp(o) / 2], ['武', (o) => o.war], ['智', (o) => o.int], ['德', (o) => o.virtue],
   ['忠', (o) => o.loyalty, null, (o) => o.loyalty < 60], ['兵', (o) => o.soldiers], ['军', (o) => o.army, (o) => o.army]];
 // cols: more columns after the standard ones, in COLS's form (the 铁铺 adds the gear each one has, feedback R08).
-export function officerTable(g, ids, { selected = null, onPick, extra, disabled, cols = [] } = {}) {
+const SECRET_COLS = new Set(['体', '忠', '兵']);
+export function officerTable(g, ids, { selected = null, onPick, extra, disabled, cols = [], masked = null } = {}) {
   let sortBy = -1;
   const COLS_ = [...COLS, ...cols];
   const table = h('table', { class: 'otable' });
   const draw = () => {
-    const D = data().officers, list = sortBy < 0 ? ids : [...ids].sort((a, b) => { const k = COLS_[sortBy][1]; return k(g.officers[b], D[b]) - k(g.officers[a], D[a]) || 0; });
+    const D = data().officers;
+    const valOf = (id, col) => (masked?.(id) && SECRET_COLS.has(col[0]) ? -1 : col[1](g.officers[id], D[id]));
+    const list = sortBy < 0 ? ids : [...ids].sort((a, b) => valOf(b, COLS_[sortBy]) - valOf(a, COLS_[sortBy]) || 0);
     const head = h('tr', {}, h('th', { class: 'ck' }), h('th', { class: 'nm' }, '武将'), ...COLS_.map(([t], i) => h('th', { class: sortBy === i ? 'on' : '', title: `按${t}排序`, onclick: () => { sortBy = sortBy === i ? -1 : i; draw(); } }, t)));
     table.replaceChildren(h('thead', {}, head), h('tbody', {}, ...list.map((id) => {
-      const o = g.officers[id], d = D[id], why = disabled?.(id), on = selected?.has(id);
+      const o = g.officers[id], d = D[id], why = disabled?.(id), on = selected?.has(id), hide = !!masked?.(id);
       return h('tr', { class: `${on ? 'on' : ''} ${why ? 'off-dis' : ''}`, 'data-id': id, title: why || null, ...(onPick && !why ? pressable(() => onPick(id), { 'aria-pressed': selected ? String(!!on) : null }) : {}) },
         h('td', { class: 'ck' }, selected ? (on ? '✓' : '') : avatar(id)),
         h('td', { class: 'nm' }, selected ? avatar(id) : null, name(id), extra?.(id) ? h('em', {}, extra(id)) : null, why ? h('em', { class: 'why' }, why) : null),
-        ...COLS_.map(([, v, show, low]) => h('td', { class: low?.(o, d) ? 'low' : '' }, show ? show(o, d) : v(o, d))));
+        ...COLS_.map(([t, v, show, low]) => {
+          const secret = hide && SECRET_COLS.has(t);
+          return h('td', { class: !secret && low?.(o, d) ? 'low' : '' }, secret ? '?' : show ? show(o, d) : v(o, d));
+        }));
     })));
   };
   draw();

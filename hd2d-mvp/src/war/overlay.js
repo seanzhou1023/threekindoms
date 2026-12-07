@@ -208,31 +208,31 @@ export function makeOverlay(wv) {
     if (!c || wv.st.busy || field.over) return null;
     // Every cell names its ground, under whoever stands on it (playtest of 2026-10-31, F04: crowded generals hide
     // the cell they stand on and the ones behind it); off his reach, also what one step onto it costs ours.
-    const u = wv.st.sel, t = field.unitAt(c.x, c.y), mine = u && u.side === human && field.turn === human;
+    const ms = wv.mySide(), u = wv.st.sel, t = field.unitAt(c.x, c.y), mine = u && u.side === ms && field.turn === ms;
     const step = mine && !t && !wv.st.deploying && !wv.st.reach?.dist.has(key) ? `　入此格耗 ${field.cost(u, c.x, c.y)}` : '';
     const ground = `<small class="ground">地形 ${field.ground(c.x, c.y)}${step}</small>`;
     if (wv.st.deploying) return (previewTip = ground);
-    return (previewTip = [tipAt(c, key, u, t, mine), ground].filter(Boolean).join('<br>'));
+    return (previewTip = [tipAt(c, key, u, t, mine, ms), ground].filter(Boolean).join('<br>'));
   }
   // field.threat for the enemy as the field stands, worked out once for each state of it (a hover asks it for every cell crossed).
   let threatMemo = { key: null, set: new Set() };
   function threatNow() {
-    const foe = human === 'att' ? 'def' : 'att', key = `${field.day}:${field.turn}:${field.pool[foe]}:${field.alive.map((u) => `${u.x},${u.y},${u.stop | 0},${u.qimen | 0},${field.O(u.id).soldiers}`).join(';')}`;
-    if (threatMemo.key !== key) threatMemo = { key, set: human ? field.threat(foe) : new Set() };
+    const ms = wv.mySide(), foe = ms === 'att' ? 'def' : 'att', key = `${field.day}:${field.turn}:${ms}:${field.pool[foe]}:${field.alive.map((u) => `${u.x},${u.y},${u.stop | 0},${u.qimen | 0},${field.O(u.id).soldiers}`).join(';')}`;
+    if (threatMemo.key !== key) threatMemo = { key, set: ms ? field.threat(foe) : new Set() };
     return threatMemo.set;
   }
-  function tipAt(c, key, u, t, mine) {
+  function tipAt(c, key, u, t, mine, ms = wv.mySide()) {
     const wid = t ? field.O(t.id).weapon : null;   // his weapon's picture closes the line, after 兵 and 体
     const info = t ? `${t.commander ? '★' : ''}${name(t.id)}　兵${field.O(t.id).soldiers}　体${field.O(t.id).hp}${wid != null && data().equipment[wid] ? `　<img class="eqi" src="${equipIcon(wid)}" alt="">` : ''}` : null;
     if (mine && wv.st.cast != null) return t && field.legal(u, wv.st.cast, t) ? `${STRATS[wv.st.cast].name} → ${name(t.id)}` : info;
-    if (mine && t && t.side !== human && field.adjacentEnemies(u).includes(t))
-      return field.pool[human] >= ATTACK_COST ? `${info}<br>攻击　机动力 −${ATTACK_COST}（余 ${field.pool[human] - ATTACK_COST}）` : `${info}<br><em>机动力不足，无法攻击</em>`;
+    if (mine && t && t.side !== ms && field.adjacentEnemies(u).includes(t))
+      return field.pool[ms] >= ATTACK_COST ? `${info}<br>攻击　机动力 −${ATTACK_COST}（余 ${field.pool[ms] - ATTACK_COST}）` : `${info}<br><em>机动力不足，无法攻击</em>`;
     if (mine && !t && wv.st.reach?.dist.has(key)) {
       const cost = wv.st.reach.dist.get(key);
       for (const [px, py] of field.path(wv.st.reach, c.x, c.y)) mark(px, py, 'path', 'route');
       // What standing there would mean (第 3 期, read-only): whom he could strike from it and how many attacks the pool would still
       // pay for, and whether the enemy could strike him there when his side next acts.
-      const left = field.pool[human] - cost, foes = field.adjacentEnemies({ ...u, x: c.x, y: c.y }), strikes = Math.floor(left / ATTACK_COST);
+      const left = field.pool[ms] - cost, foes = field.adjacentEnemies({ ...u, x: c.x, y: c.y }), strikes = Math.floor(left / ATTACK_COST);
       const reachOf = foes.length ? `<br>到此可攻击：${foes.map((e) => name(e.id)).join('、')}${strikes ? `（余下的机动力够攻击 ${strikes} 次）` : '<em>（余下的机动力不够攻击）</em>'}` : '';
       const danger = threatNow().has(key) ? '<br><em>在敌军威胁范围内</em>' : '';
       return `移动　机动力 −${cost}（余 ${left}）${terr(c.x, c.y) === CASTLE && u.side === 'att' ? '<br><strong>踏上城格即攻占</strong>' : ''}${reachOf}${danger}`;

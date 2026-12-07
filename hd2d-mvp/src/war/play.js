@@ -11,6 +11,7 @@ import { ORIGINAL, paced, hold as holdBeat } from '../pace.js';
 import { stage } from '../commitguard.js';
 import { tween, STRAT_SCENE, STRAT_CUE, STRAT_FX } from './shared.js';
 import { castRun } from '../core/batch.js';
+import { genericArt } from '../core/pack.js';
 
 export function makePlay(wv) {
   const { ctx, field, audio, ui, human, scene, wx, wz, topY, terr, views, place, removeGone, drop, addUnit, FIGURE, clearMarks, view, focusOn, followPoint,
@@ -130,7 +131,7 @@ export function makePlay(wv) {
     const rank = (lu) => (order.includes(lu.id) ? order.indexOf(lu.id) : order.length);
     for (const lu of takeLevelUps(field.g).sort((x, y) => rank(x) - rank(y))) {
       const u = field.units.find((x) => x.id === lu.id), v = u && views.get(u), o = field.O(lu.id);
-      if (!u || u.side !== human || u.gone || o.status === DEAD) continue;
+      if (!u || !field.isHuman(u.side) || u.gone || o.status === DEAD) continue;
       if (v) {
         focusOn(u);
         const at = v.g.position.clone(); at.y += 0.8; levelUp(scene, at);
@@ -202,7 +203,9 @@ export function makePlay(wv) {
   }
 
   // 布阵 (6.7 §6.5): the human side may move each unit to any free cell inside its rectangle, any terrain.
-  const rect = human ? (human === 'att' ? field.dep.attacker_rect : field.dep.defender_rect) : null;
+  const rectOf = (s) => (s === 'att' ? field.dep.attacker_rect : s === 'def' ? field.dep.defender_rect : null);
+  wv.rectOf = rectOf;
+  const rect = human && human !== 'both' ? rectOf(human) : null;
   // n: times in a row from the one confirmation (羽之@devblog, 2026-11-18): src/core/batch.js castRun casts them, each the rules'
   // own cast, and they are shown as one (playRun). One time is the cast as it has always been, shown as ever.
   async function castOn(u, id, t, n = 1) {
@@ -218,7 +221,7 @@ export function makePlay(wv) {
     // as it was before the choice (showOptions → unframeCast). Esc steps back as ever; 再施 (X) still brings the choice back.
     // The input that closed the result acts on nothing here (stage()); he is let go only if he left the field or the war is over.
     st.busy = false;
-    if (u.gone || field.over || field.turn !== human) st.sel = null;
+    if (u.gone || field.over || field.turn !== wv.mySide()) st.sel = null;
     else if (id !== 11 && castable(u, id)) { st.cast = id; st.peek = null; }
     stage(); showOptions(); hud(); check();
   }
@@ -264,11 +267,12 @@ export function makePlay(wv) {
   }
   async function playStrategy(u, t, id, res) {
     if (res.steps) return playRun(u, t, id, res);
+    const ms = wv.mySide(), secretAmbush = human === 'both' && id === 11;
     const name0 = STRATS[id].name;
-    ui.log(`${name(u.id)} 施展<strong>${name0}</strong>${t ? `→${name(t.id)}` : ''}`);
+    if (!secretAmbush) ui.log(`${name(u.id)} 施展<strong>${name0}</strong>${t ? `→${name(t.id)}` : ''}`);
     const cue = () => { if (!audio.cue(STRAT_CUE[id])) audio.sfx('sfx-horn'); }; // its phrase, then the war theme from the top (T13)
     // The player has just picked the target on the view he has and keeps it; an enemy's 计略 is shown to him (devblog #96, 2026-11-03).
-    if (u.side !== human) focusOn(t || u);
+    if (u.side !== ms) focusOn(t || u);
     // The original's beats (src/pace.js): the cast animation names the 计略 and plays its phrase, then a window
     // tells what it did while the effect lands on the board, then the board has the rest of the 3.48 s. Without
     // the picture (演出 off) a banner stands in for the cast.
@@ -277,7 +281,7 @@ export function makePlay(wv) {
     const t0 = performance.now(); // the window and the board keep the original's time after the show, however long it ran
     // The face the original's window wears (bank 12 $AACD / $AAE5, bank 13 $C0B6 / $C0C0): the player's caster, 喜 when
     // it works and 忧 when it fails; an enemy's 计略 is told by the one it was aimed at, the other way round.
-    const mine = u.side === human, who = mine ? u.id : t?.id ?? res.hits?.[0]?.u.id ?? null;
+    const mine = u.side === ms, who = mine ? u.id : t?.id ?? res.hits?.[0]?.u.id ?? null;
     const told = ui.stratResult?.(name0, res.hit ? res.lines.join('<br>') : mine ? '计略失败了，非常抱歉。' : `${name0}失败了。`, who, res.hit === mine ? 'joy' : 'grief');
     const v = t && views.get(t);
     if (v && res.hit) {
@@ -290,7 +294,7 @@ export function makePlay(wv) {
     const lost = new Map();
     for (const h of res.hits) if (h.hp || h.rice || h.soldiers) lost.set(h.u, [...(lost.get(h.u) ?? []), h.hp ? `体−${-h.hp}` : h.rice ? `米−${-h.rice}` : `−${-h.soldiers}`]);
     for (const [v, l] of lost) lossNum(v, 0, { text: l.join('　'), hold: 1600 });
-    for (const l of res.lines) ui.log(`　${l}`);
+    if (!secretAmbush) for (const l of res.lines) ui.log(`　${l}`);
     for (const h of res.hits) if (views.get(h.u)) wv.tag(h.u);
     if (res.hit) for (const [x, vw] of views) if (!x.gone && vw.g.parent && x.stop > 0) wv.tag(x); // 虚兵 / 连环 hold with no loss to report: their tags say so now
     if (id === 8 && res.hit && t) { drop(views.get(t).g); views.delete(t); addUnit(t); }
@@ -305,7 +309,8 @@ export function makePlay(wv) {
   // The 退却 and the village's shop and clinic cost nothing, but at 0 the original gives no chance for them either.
   function check() {
     if (field.over) { if (wv.done) { const d = wv.done; wv.done = null; clearMarks(); setTimeout(() => d(field.over), 900); } return; }
-    if (human && field.turn === human && field.pool[human] <= 0 && wv.endHuman && !st.busy) { ui.log('机动力用尽，本日行动结束'); endTurn(); }
+    const ms = wv.mySide();
+    if (ms && field.turn === ms && field.pool[ms] <= 0 && wv.endHuman && !st.busy) { ui.log('机动力用尽，本日行动结束'); endTurn(); }
   }
 
   // The AI takes its turn one cell at a time, unit after unit (the original dispatcher, 10 frames a cell).
@@ -351,8 +356,265 @@ export function makePlay(wv) {
   }
   // Drives both sides until the war ends; the human side waits for endTurn().
   wv.endHuman = undefined;
+  async function deployOne(side) {
+    wv.deploySide = side;
+    if (ctx.onTurnHandoff) await ctx.onTurnHandoff(side, 'deploy');
+    st.deploying = true; hud(); ui.deploy?.(true);
+    const first = field.side(side)[0]; if (first) { focusOn(first); st.sel = first; }
+    showDeploy();
+    await new Promise((res) => (wv.endDeploy = res));
+  }
+  function syncFromProjection(proj) {
+    if (!proj) return;
+    const { snap, war: wSnap, officers } = proj;
+    if (officers) {
+      for (const [id, o] of Object.entries(officers)) {
+        if (field.g.officers[id]) Object.assign(field.g.officers[id], o);
+      }
+    }
+    if (wSnap) {
+      field.war.att.rice = wSnap.att.rice;
+      if (wSnap.att.gold != null) field.war.att.gold = wSnap.att.gold;
+      field.war.def.rice = wSnap.def.rice;
+      if (wSnap.def.gold != null) field.war.def.gold = wSnap.def.gold;
+    }
+    if (snap) {
+      field.pool = { ...snap.pool };
+      field.day = snap.day;
+      field.turn = snap.turn;
+      field.over = snap.over;
+      if (snap.commanderRetreat) field.commanderRetreat = snap.commanderRetreat;
+      field.ambush = snap.ambush ? Object.fromEntries(Object.entries(snap.ambush).map(([k, a]) => [k, a && { ...a, u: field.units[a.u] }])) : null;
+      for (const su of snap.units) {
+        const u = field.units.find((x) => x.id === su.id);
+        if (u) {
+          const sideChanged = u.side !== su.side;
+          Object.assign(u, su);
+          if (sideChanged && !u.gone) {
+            if (views.get(u)) { drop(views.get(u).g); views.delete(u); }
+            addUnit(u);
+          }
+        }
+      }
+    }
+  }
+
+  async function tellOnlineLevelUps(list = [], order = []) {
+    if (!list?.length) return;
+    const ms = wv.mySide();
+    const rank = (lu) => (order.includes(lu.id) ? order.indexOf(lu.id) : order.length);
+    for (const lu of [...list].sort((x, y) => rank(x) - rank(y))) {
+      const u = field.units.find((x) => x.id === lu.id), v = u && views.get(u), o = field.O(lu.id);
+      if (!u || (ms && u.side !== ms) || u.gone || o.status === DEAD) continue;
+      if (v) {
+        focusOn(u);
+        const at = v.g.position.clone(); at.y += 0.8; levelUp(scene, at);
+        lossNum(u, 0, { text: `等级 ${lu.to}`, hold: 1800, gain: true });
+        wv.tag(u);
+      }
+      if (!audio.cue('cue-levelup')) audio.sfx('sfx-levelup');
+      if (v) await holdBeat(500);
+      const gain = lu.war - lu.warFrom;
+      ui.log(`<strong>${name(lu.id)}升至等级 ${lu.to}</strong>${gain ? `，武力 ${lu.warFrom}→${lu.war}` : ''}`);
+      await ui.levelUp?.({ id: lu.id, from: lu.from, to: lu.to, warFrom: lu.warFrom, war: lu.war });
+    }
+  }
+
+  async function playOnlineEvent(msg) {
+    const net = ctx.online;
+    if (!net) return;
+    const ms = wv.mySide();
+    switch (msg.kind) {
+      case 'deploy_ready':
+        if (!st.deploying) ui.deploy?.('waiting');
+        break;
+      case 'deploy_done':
+        st.deploying = false;
+        syncFromProjection(msg.proj);
+        ui.deploy?.(false);
+        clearMarks(); st.sel = null;
+        for (const u of field.alive) { place(u); wv.faceFoes(u); wv.tag(u); }
+        hud();
+        net._resolveDeployDone?.();
+        break;
+      case 'turn_start': {
+        syncFromProjection(msg.proj);
+        ui.log(`—— 第${field.day}日 ${sideLabel(field.turn)}行动 ——`);
+        const first = field.side(field.turn).find((u) => u.commander) || field.side(field.turn)[0];
+        if (first) focusOn(first);
+        st.last = null; st.busy = false;
+        select(null);
+        for (const u of field.alive) if (views.get(u)) wv.tag(u);
+        hud();
+        if (ms && field.turn === ms) stage();
+        break;
+      }
+      case 'move': {
+        const u = field.units.find((x) => x.id === msg.id);
+        st.busy = true;
+        if (u && views.get(u) && msg.path?.length) {
+          if (u.side === ms) for (const [px, py] of msg.path) mark(px, py, 'path');
+          const prevHeading = views.get(u).heading.clone();
+          const prevX = u.x, prevY = u.y;
+          syncFromProjection(msg.proj);
+          hud();
+          await moveAlong(u, msg.path, { follow: u.side !== ms });
+          if (u.side === ms && !msg.ambush && !field.over) {
+            st.last = { u, x: prevX, y: prevY, spent: msg.spent ?? 0, path: msg.path, heading: prevHeading };
+          } else {
+            st.last = null;
+          }
+        } else {
+          syncFromProjection(msg.proj);
+        }
+        if (msg.ambush && u && views.get(u)) {
+          const amb = msg.ambush;
+          ui.log(`<em>${name(u.id)}中了${name(amb.byId)}的十面埋伏！损兵 ${amb.damage}</em>`);
+          audio.sfx('sfx-clash');
+          STRATEGY_FX.encircle(scene, views.get(u).g.position.clone().setY(1));
+          wv.tag(u);
+          await ui.stratResult?.('十面埋伏', u.side === ms ? `遭到敌方伏兵奇袭，士兵减少了 ${amb.damage} 人。` : `伏兵发动奇袭，敌兵减少了 ${amb.damage} 人。`, u.side === ms ? u.id : amb.byId, u.side === ms ? 'grief' : 'joy');
+        }
+        await tellOnlineLevelUps(msg.levelUps);
+        st.busy = false;
+        showOptions(); hud();
+        break;
+      }
+      case 'undo': {
+        const u = field.units.find((x) => x.id === msg.id);
+        st.busy = true; st.last = null;
+        syncFromProjection(msg.proj);
+        ui.log(`撤销 ${name(msg.id)} 的移动，退还机动力 ${msg.spent}`);
+        hud();
+        if (u && views.get(u) && msg.path?.length) await moveAlong(u, msg.path, { perCell: 100 });
+        st.busy = false;
+        if (u && u.side === ms) select(u); else showOptions();
+        break;
+      }
+      case 'cast': {
+        const u = field.units.find((x) => x.id === msg.id);
+        const t = msg.targetId != null ? field.units.find((x) => x.id === msg.targetId) : null;
+        st.busy = true; st.last = null;
+        syncFromProjection(msg.proj);
+        if (u && !msg.run?.secretAmbush) {
+          const hydrated = {
+            ...msg.run,
+            steps: (msg.run.steps || []).map((s) => ({
+              ...s,
+              hits: (s.hits || []).map((h) => ({ ...h, u: field.units.find((x) => x.id === h.id) })).filter((h) => h.u),
+            })),
+          };
+          await playStrategy(u, t, msg.stratId, msg.n > 1 ? hydrated : hydrated.steps[0]);
+        }
+        await tellOnlineLevelUps(msg.levelUps);
+        st.busy = false;
+        if (!u || u.gone || field.over || field.turn !== ms) st.sel = null;
+        stage(); showOptions(); hud();
+        break;
+      }
+      case 'retreat': {
+        syncFromProjection(msg.proj);
+        ui.log(`${name(msg.id)} 退往${cityName(msg.city)}`);
+        removeGone();
+        if (st.sel?.id === msg.id) st.sel = null;
+        st.busy = false; showOptions(); hud();
+        break;
+      }
+      case 'service': {
+        syncFromProjection(msg.proj);
+        const u = field.units.find((x) => x.id === msg.id);
+        ui.log(`${name(msg.id)}：${msg.msg}`);
+        if (u) wv.tag(u);
+        st.busy = false; hud(); showOptions();
+        break;
+      }
+      case 'shop': {
+        const u = field.units.find((x) => x.id === msg.id);
+        const before = u ? genericArt('', field.O(u.id).weapon) : '';
+        syncFromProjection(msg.proj);
+        if (msg.res) ui.log(msg.res.ok ? msg.res.msg : `${name(msg.id)}：${msg.res.msg}`);
+        if (u && msg.res?.ok && genericArt('', field.O(u.id).weapon) !== before && views.get(u)) {
+          drop(views.get(u).g); views.delete(u); addUnit(u);
+        }
+        if (u) wv.tag(u);
+        st.busy = false; hud(); showOptions();
+        break;
+      }
+      case 'lunge': {
+        const a = field.units.find((x) => x.id === msg.attId);
+        const d = field.units.find((x) => x.id === msg.defId);
+        st.busy = true; st.last = null;
+        ui.log(`${name(msg.attId)} 攻击 ${name(msg.defId)}`);
+        if (a && d && views.get(a)) { focusOn(a); await lunge(a, d); }
+        break;
+      }
+      case 'skirmish_end': {
+        const a = field.units.find((x) => x.id === msg.attId);
+        const d = field.units.find((x) => x.id === msg.defId);
+        syncFromProjection(msg.proj);
+        const res = msg.res;
+        ui.log(`　${name(msg.defId)} 损兵 ${res.lossD}，${name(msg.attId)} 损兵 ${res.lossA}`);
+        for (const [u, info] of [[a, res.a], [d, res.d]]) {
+          if (!u || !info) continue;
+          if (info.fate === 'dead') ui.log(`　<em>${name(u.id)} 阵亡</em>`);
+          if (info.fate === 'captured') ui.log(`　<em>${name(u.id)} 被俘</em>`);
+          if (info.fate === 'defected') ui.log(`　<em>${name(u.id)} 归降，转投${factionName(field.g, field.faction(u.side))}军</em>`);
+          if (!u.gone && views.get(u)) wv.tag(u);
+        }
+        if (res.duel?.retreated) ui.log(`　${name(res.duel.retreated)} 从单挑中退却`);
+        removeGone();
+        await tellOnlineLevelUps(msg.levelUps, [msg.attId, msg.defId]);
+        st.busy = false;
+        if (st.sel && (st.sel.gone || st.sel.side !== ms)) st.sel = null;
+        showOptions(); stage(); hud();
+        break;
+      }
+      case 'day_tick': {
+        syncFromProjection(msg.proj);
+        const qList = (msg.qimen || []).map((q) => ({ u: field.units.find((x) => x.id === q.id), loss: q.loss })).filter((q) => q.u);
+        if (qList.some((q) => q.loss > 0)) {
+          st.busy = true;
+          try { await qimenBeat(qList); await tellOnlineLevelUps(msg.levelUps); } finally { st.busy = false; }
+        }
+        for (const u of field.alive) if (views.get(u)) wv.tag(u);
+        hud();
+        break;
+      }
+    }
+    if (field.over && wv.done) {
+      const d = wv.done; wv.done = null; clearMarks(); setTimeout(() => d(field.over), 500);
+    }
+  }
+
   async function loop() {
-    if (human && rect && !field.resumed) { // a suspended war taken up again (src/core/suspend.js) was deployed before it stopped
+    if (ctx.online) {
+      const net = ctx.online, ms = wv.mySide();
+      if (net.deploying) {
+        if (ms && rectOf(ms) && !net.deployReady?.[ms]) {
+          st.deploying = true; hud(); ui.deploy?.(true);
+          const first = field.side(ms)[0]; if (first) { focusOn(first); st.sel = first; }
+          showDeploy();
+          await new Promise((res) => (wv.endDeploy = res));
+        }
+        if (net.deploying) ui.deploy?.('waiting');
+        await net.deployDonePromise;
+        ui.deploy?.(false);
+      }
+      for (const u of field.alive) wv.faceFoes(u);
+      hud();
+      return; // Further turns/events are driven reactively via playOnlineEvent() until WAR_END!
+    }
+    if (human === 'both' && !field.resumed) {
+      const defDefault = new Map(field.side('def').map((u) => [u, [u.x, u.y]]));
+      if (rectOf('def')) await deployOne('def');
+      const defStaged = new Map(field.side('def').map((u) => [u, [u.x, u.y]]));
+      // Reset defender to default positions so attacker cannot peek at defender's custom rearrangement during 布阵.
+      for (const [u, [x, y]] of defDefault) { u.x = x; u.y = y; place(u); }
+      if (rectOf('att')) await deployOne('att');
+      wv.deploySide = null; ui.deploy?.(false);
+      for (const [u, [x, y]] of defStaged) { u.x = x; u.y = y; place(u); }
+      for (const u of field.alive) wv.faceFoes(u);
+    } else if (human && rect && !field.resumed) { // a suspended war taken up again (src/core/suspend.js) was deployed before it stopped
       st.deploying = true; hud(); ui.deploy?.(true);
       const first = field.side(human)[0]; if (first) { focusOn(first); st.sel = first; }
       showDeploy();
@@ -361,11 +623,13 @@ export function makePlay(wv) {
       for (const u of field.alive) wv.faceFoes(u); // both armies as they now stand (a placing ride may still be settling)
     }
     while (!field.over) {
-      if (field.turn === human) {
-        ui.log(`—— 第${field.day}日 ${sideLabel(human)}行动 ——`); // silent, as in the original (D43: no war-start phrase each day)
+      if (field.isHuman(field.turn)) {
+        const curSide = field.turn;
+        if (ctx.onTurnHandoff) { select(null); hud(); await ctx.onTurnHandoff(curSide, 'turn'); }
+        ui.log(`—— 第${field.day}日 ${sideLabel(curSide)}行动 ——`); // silent, as in the original (D43: no war-start phrase each day)
         // The camera turns to the commander but no one is selected: with him selected, a click that missed another
         // general landed on an empty cell in his reach and marched him off (player feedback, 2026-11-03).
-        const first = field.side(human).find((u) => u.commander) || field.side(human)[0];
+        const first = field.side(curSide).find((u) => u.commander) || field.side(curSide)[0];
         if (first) focusOn(first);
         select(null);
         hud(); stage(); // our day begins: a key held through the enemy's turn (or a report closed on it) does not end it (src/commitguard.js)
@@ -380,6 +644,16 @@ export function makePlay(wv) {
     }
     check();
   }
-  function endTurn() { if (st.busy || st.confirm || st.strike || field.turn !== human || !wv.endHuman) return; st.peek = null; const f = wv.endHuman; wv.endHuman = null; f(); }
-  return { lock, faceToward, pose, moveAlong, burst, lossNum, tellLevelUps, qimenBeat, lunge, recoil, playAttack, rect, castOn, playStrategy, playRun, check, aiSide, loop, endTurn };
+  function endTurn() {
+    const ms = wv.mySide();
+    if (ctx.online) {
+      if (!ms || st.busy || st.confirm || st.strike || field.turn !== ms) return;
+      st.peek = null; select(null); st.busy = true; showOptions();
+      ctx.online.client.warCmd('endTurn');
+      return;
+    }
+    if (st.busy || st.confirm || st.strike || field.turn !== ms || !wv.endHuman) return;
+    st.peek = null; const f = wv.endHuman; wv.endHuman = null; f();
+  }
+  return { lock, faceToward, pose, moveAlong, burst, lossNum, tellLevelUps, qimenBeat, lunge, recoil, playAttack, rect, rectOf, castOn, playStrategy, playRun, check, aiSide, loop, endTurn, playOnlineEvent };
 }

@@ -17,8 +17,9 @@ const VILLAGE_MARK = { 病院: ['医', '病院'], 武器店: ['武', '武器店'
 const ACT_STAGES = new Set(['strats', 'targets', 'confirm', 'attacks', 'strike']);
 
 export function createWarRoster(war, host, { blocking = () => false } = {}) {
-  const field = war.field, human = field.human;
-  if (!human) return null;
+  const field = war.field;
+  if (!field.human) return null;
+  const sideNow = () => war.activeSide ?? (field.human === 'both' ? field.turn : field.human);
 
   const box = document.createElement('div');
   box.className = 'panel warroster';
@@ -137,17 +138,17 @@ export function createWarRoster(war, host, { blocking = () => false } = {}) {
   list.addEventListener('pointerleave', () => clearHover());
   list.addEventListener('scroll', () => syncMore(), { passive: true });
 
-  const unitsOf = () => field.alive.filter((u) => u.side === human).sort((a, b) => Number(!!b.commander) - Number(!!a.commander));
+  const unitsOf = () => { const s = sideNow(); return field.alive.filter((u) => u.side === s).sort((a, b) => Number(!!b.commander) - Number(!!a.commander)); };
 
   const badgesOf = (u, canAct) => {
-    const out = [];
+    const s = sideNow(), out = [];
     if (u.qimen) out.push(['奇', 'qimen', field.kongmingOn() ? `奇门遁甲（余${u.qimen}日）` : `奇门遁甲（余${u.qimen}日，诸葛亮不在场）`]);
     else if (u.stop) out.push(['困', 'hold', `${u.stopBy ?? '受困'}（余${u.stop}日）`]);
     if (field.ambush?.[u.side]?.u === u) out.push(['伏', 'ambush', '伏兵中']);
     const vk = field.village(u)?.kind;
     if (vk && VILLAGE_MARK[vk]) out.push([VILLAGE_MARK[vk][0], 'place', `所在：${VILLAGE_MARK[vk][1]}`]);
     else if (field.terr(u.x, u.y) === CASTLE) out.push(['城', 'place', '驻守城池']);
-    if (canAct && field.pool[human] >= ATTACK_COST && field.adjacentEnemies(u).length > 0) out.push(['攻', 'atk', '相邻有敌将可攻击']);
+    if (canAct && field.pool[s] >= ATTACK_COST && field.adjacentEnemies(u).length > 0) out.push(['攻', 'atk', '相邻有敌将可攻击']);
     return out;
   };
 
@@ -155,7 +156,7 @@ export function createWarRoster(war, host, { blocking = () => false } = {}) {
     e.stopPropagation();
     if (blocking() || war.st.busy || field.over) return;
     clearHover();
-    const st = war.st, mineTurn = field.turn === human || st.deploying;
+    const st = war.st, mineTurn = field.turn === sideNow() || st.deploying;
     if (!mineTurn) {
       war.centreOn?.(u.x, u.y);
       if (PHONE) setOpen(false);
@@ -330,11 +331,12 @@ export function createWarRoster(war, host, { blocking = () => false } = {}) {
       else place();
       syncToastVar();
     }
+    const human = sideNow();
     const mine = unitsOf();
     const canAct = field.turn === human && !st.deploying && !st.busy && !field.over;
     const waiting = !st.deploying && (field.turn !== human || st.busy);
     const key = [
-      field.day, field.turn, field.pool[human], st.sel?.id ?? '', st.deploying ? 1 : 0, waiting ? 1 : 0,
+      human, field.day, field.turn, field.pool[human], st.sel?.id ?? '', st.deploying ? 1 : 0, waiting ? 1 : 0,
       ...mine.map((u) => {
         const o = field.O(u.id);
         return `${u.id}:${u.commander ? 1 : 0}:${u.x},${u.y}:${o.soldiers}:${o.hp}:${u.qimen || 0}:${u.stop || 0}:${field.ambush?.[u.side]?.u === u ? 1 : 0}:${field.village(u)?.kind || ''}:${field.terr(u.x, u.y)}:${canAct && field.pool[human] >= ATTACK_COST && field.adjacentEnemies(u).length > 0 ? 1 : 0}`;
