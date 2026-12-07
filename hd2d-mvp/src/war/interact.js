@@ -11,8 +11,9 @@ import { UNTIL_HIT } from '../core/batch.js';
 import { genericArt } from '../core/pack.js';
 
 export function makeInteract(wv) {
-  const { field, audio, ui, scene, terr, inside, views, removeGone, mark, clearMarks, clearPreview, cursor, frameCast, keepInView, unframeCast } = wv;
+  const { ctx, field, audio, ui, scene, terr, inside, views, removeGone, mark, clearMarks, clearPreview, cursor, frameCast, keepInView, unframeCast } = wv;
   const ms = () => wv.mySide();
+  const net = ctx?.online ?? null;
   // --- Interaction state ---
   // peek: an enemy clicked while one of ours is selected — his particulars show, ours stays selected, and beside
   // him stands the 攻击 prompt when he can be struck (playtest of 2026-10-31, F02: a click meant to look at an
@@ -36,8 +37,9 @@ export function makeInteract(wv) {
   function hud() {
     const human = ms(), mine = human || 'att', foe = mine === 'att' ? 'def' : 'att';
     ui.warHud({
-      day: field.day, max: MAX_DAY, myTurn: field.turn === human, deploying: st.deploying, canUndo: !!st.last, city: cityName(field.war.city),
-      me: { name: sideLabel(mine), pool: field.pool[mine], rice: field.chest(mine).rice, gold: field.chest(mine).gold, troops: field.troops(mine), role: mine === 'att' ? '攻' : '守' },
+      day: field.day, max: MAX_DAY, myTurn: !!human && field.turn === human, deploying: st.deploying, canUndo: !!st.last, city: cityName(field.war.city),
+      spectator: net && !human,
+      me: { name: sideLabel(mine), pool: field.pool[mine], rice: field.chest(mine).rice, gold: field.chest(mine).gold ?? '—', troops: field.troops(mine), role: mine === 'att' ? '攻' : '守' },
       foe: { name: sideLabel(foe), pool: field.pool[foe], rice: field.chest(foe).rice, troops: field.troops(foe) },
     });
   }
@@ -145,7 +147,14 @@ export function makeInteract(wv) {
     if (!u && st.sel && inRect(x, y)) { const s = st.sel; s.x = x; s.y = y; audio.sfx('sfx-step'); showDeploy(); wv.moveAlong(s, [[x, y]], { perCell: 240, follow: false, face: 'foes' }); }
   }
   wv.endDeploy = undefined;
-  function finishDeploy() { if (!st.deploying) return; st.deploying = false; clearMarks(); st.sel = null; wv.endDeploy?.(); }
+  function finishDeploy() {
+    if (!st.deploying) return;
+    st.deploying = false; clearMarks(); st.sel = null;
+    if (net && ms()) {
+      net.client.warCmd('deploy', { positions: field.side(ms()).map((u) => ({ id: u.id, x: u.x, y: u.y })) });
+    }
+    wv.endDeploy?.();
+  }
   // e: the input that made the click (a pointer release, a key, nothing for the pad or a script), for src/commitguard.js.
   async function clickCell(x, y, e) {
     const human = ms();
@@ -212,6 +221,12 @@ export function makeInteract(wv) {
     // the same cell again, or 确认移动 on his card, moves him. Another gold cell asks about that one instead. Not with the pad:
     // its cursor on the cell already shows the route, and A moves at once (phoneTouch).
     if (phoneTouch() && !(asked && asked.x === x && asked.y === y)) { st.moveAsk = { x, y, spent }; st.hoverCell = { x, y }; st.through = null; hot(st.hoverCell); showOptions(); return; }
+    if (net) {
+      wv.lock();
+      st.last = { u: s, x: s.x, y: s.y, spent, path, heading: views.get(s).heading.clone() };
+      net.client.warCmd('move', { id: s.id, x, y });
+      return;
+    }
     wv.lock(); for (const [px, py] of path) mark(px, py, 'path');
     st.last = { u: s, x: s.x, y: s.y, spent, path, heading: views.get(s).heading.clone() };
     field.move(s, x, y, spent); hud();
@@ -239,6 +254,11 @@ export function makeInteract(wv) {
     if (!s || s.entering || st.busy || field.over || !fresh(e)) return;
     const a = st.sel;
     if (a !== s.a || !attackable(a, s.t)) { ui.log(`<em>无法攻击${name(s.t.id)}</em>`); st.strike = null; st.ask = null; return showOptions(); }
+    if (net) {
+      s.entering = true; wv.lock(); st.last = null; st.strike = null; st.ask = null;
+      net.client.warCmd('attack', { attId: a.id, defId: s.t.id });
+      return;
+    }
     s.entering = true; wv.lock(); st.last = null;
     const res = field.attack(a, s.t);
     await wv.playAttack(a, s.t, res); hud();
@@ -301,12 +321,20 @@ export function makeInteract(wv) {
     if (!fresh(e)) return false;
     st.confirm = null; st.ask = null; st.cast = null;
     if (c.u.gone || !field.canCast(c.u, c.id, c.t)) { refuse(c.u, c.id); return false; }
-    wv.castOn(c.u, c.id, c.t, Math.min(c.n ?? 1, runMax(c.id)));
+    const count = Math.min(c.n ?? 1, runMax(c.id));
+    if (net) {
+      wv.lock(); st.last = null;
+      lastCast.set(c.u, { id: c.id, t: c.t });
+      net.client.warCmd('cast', { id: c.u.id, stratId: c.id, targetId: c.t?.id ?? null, n: count });
+      return true;
+    }
+    wv.castOn(c.u, c.id, c.t, count);
     return true;
   }
   // Undo rides back along the same route, a little quicker than the way out, facing the way he rides, and stands as he stood before.
   async function undo() {
     const human = ms(), l = st.last; if (!l || st.busy || st.confirm || st.strike || field.turn !== human) return;
+    if (net) { wv.lock(); st.last = null; net.client.warCmd('undo'); return; }
     l.u.x = l.x; l.u.y = l.y; field.pool[human] += l.spent; st.last = null;
     ui.log(`撤销 ${name(l.u.id)} 的移动，退还机动力 ${l.spent}`); hud();
     wv.lock();
@@ -319,6 +347,7 @@ export function makeInteract(wv) {
   function retreat(city, u = st.sel, { held = false } = {}) {
     const human = ms();
     if (!u || u.gone || u.side !== human || (st.busy && !held) || field.over || field.turn !== human || !field.retreatTargets(u).includes(city)) return false;
+    if (net) { st.last = null; net.client.warCmd('retreat', { id: u.id, city }); return true; }
     field.retreat(u, city); ui.log(`${name(u.id)} 退往${cityName(city)}`); removeGone(); st.sel = null; showOptions(); hud(); wv.check();
     return true;
   }
@@ -328,6 +357,7 @@ export function makeInteract(wv) {
   function shop(u, eq, { held = false } = {}) {
     const human = ms();
     if (!u || u.gone || u.side !== human || (st.busy && !held) || field.over || field.turn !== human) return;
+    if (net) { net.client.warCmd('shop', { id: u.id, eq }); return; }
     const before = genericArt('', field.O(u.id).weapon), res = field.buyEquip(u, eq);
     ui.log(res.ok ? res.msg : `${name(u.id)}：${res.msg}`);
     // A general riding as the generic one takes up the look of the new weapon's class at once (core/pack.js genericArt, war/units.js).
@@ -337,9 +367,8 @@ export function makeInteract(wv) {
   }
   function service(kind, q) {
     const human = ms(), u = st.sel; if (!u || u.gone || u.side !== human || st.busy || field.over || field.turn !== human) return;
-    // The original takes the 50 gold from a general at full HP too and heals 0 (research/war-maps-movement-evidence.md §5);
-    // the rules keep that, the view does not offer it (feedback R03, 2026-11-02).
     if (kind === 'hospital' && field.O(u.id).hp >= maxHp(field.O(u.id))) { ui.log(`${name(u.id)}体力已满，无需治疗`); return; }
+    if (net) { net.client.warCmd('service', { id: u.id, kind, q }); return; }
     const msg = kind === 'hospital' ? field.hospital(u) : kind === 'sell' ? field.sellRice(u, q) : field.buyRice(u, q);
     ui.log(`${name(u.id)}：${msg}`); wv.tag(u); hud(); showOptions();
   }

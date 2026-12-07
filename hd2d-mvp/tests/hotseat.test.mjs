@@ -49,9 +49,12 @@ test('2P hotseat setup, turn handoff curtain, strict fog isolation, and off-turn
   await page.evaluate((cid) => { document.querySelector(`.ctag`) && window.__game.debug.hud(); void cid; }, fogCheck.foeCity);
 
   // Queue a digest note onto otherHuman and end first human's turn -> verify Privacy Curtain appears for otherHuman!
+  // Every computer house is made an ally of both rulers first, so no AI attack or envoy (each with its own curtain) can come
+  // between the two human turns on an unlucky seed.
   await page.evaluate((foeF) => {
     const g = window.__game.g;
     ((g.digests ||= {})[foeF] ||= []).push('测试军情：敌军曾窥探边境');
+    for (const f of g.factions) if (f.ai && f.ruler != null) for (const hf of [1, 4]) { f.alliance[hf] = 12; g.factions[hf].alliance[f.id] = 12; }
   }, otherHuman);
 
   await page.locator('.endturn button').click();
@@ -64,7 +67,9 @@ test('2P hotseat setup, turn handoff curtain, strict fog isolation, and off-turn
   } finally { stopAi(); }
   const curtainText = await page.locator('.handoff-curtain').innerText();
   assert.ok(curtainText.includes(otherHuman === 1 ? '曹操' : '刘备'), `curtain names incoming ruler: ${curtainText}`);
+  assert.ok(curtainText.includes('战略回合'), `the curtain is the strategy turn's: ${curtainText}`);
   await page.locator('.handoff-curtain button:not(.arming)').click();
+  await page.locator('.handoff-curtain').waitFor({ state: 'detached', timeout: 5000 });
 
   // Off-turn digest modal should appear for otherHuman!
   await page.locator('.shade', { hasText: '上轮军情' }).waitFor({ timeout: 15000 });
@@ -129,6 +134,8 @@ test('PvP Field War stages blind defender deployment before attacker deployment 
     await page.locator('.btn.primary', { hasText: '返回大地图' }).click({ timeout: 30000 });
     await page.waitForFunction(() => document.body.dataset.screen === 'strategy' && !document.querySelector('.shade, .banner, .handoff-curtain'), null, { timeout: 30000 });
   } finally { stopWarMsg(); }
+  // fieldWar() still settles (fade, checkFactions, the turn's hand-back) after the map is back: let it finish under __noCurtain.
+  await page.waitForTimeout(1500);
   await page.evaluate(() => { window.__noCurtain = false; });
   assert.deepEqual(page.errors, []);
 });

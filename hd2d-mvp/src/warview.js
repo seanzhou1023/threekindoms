@@ -26,7 +26,7 @@ export { woodsOf, tween, GREY_LIGHTS, SUN_CLEAR, SUN_K, keySun } from './war/sha
 export function createWarView(ctx, field) {
   const wv = {
     ctx, field, T0: performance.now(), threatOn: false, threatKey: null, deploySide: null,
-    mySide() { return this.deploySide ?? (field.human === 'both' ? field.turn : field.human); },
+    mySide() { return ctx.online ? ctx.online.mySide : (this.deploySide ?? (field.human === 'both' ? field.turn : field.human)); },
   };
   Object.assign(wv, makeBoard(wv));
   Object.assign(wv, makeUnits(wv));
@@ -118,6 +118,7 @@ export function createWarView(ctx, field) {
     openStrategies: wv.openStrategies, commitCast: wv.commitCast, runCount: wv.runCount, openAttacks: wv.openAttacks, commitAttack: wv.commitAttack, attack: wv.commitAttack, locate: wv.locate,
     keepInView: wv.keepInView, seenClearAt: wv.seenClearAt, recast: wv.recast, finishDeploy: wv.finishDeploy, cancel: wv.cancel, st: wv.st,
     playStrategy: wv.playStrategy, playAttack: wv.playAttack, // also driven by tests/war.test.mjs and tests/levelup.test.mjs
+    playOnlineEvent: wv.playOnlineEvent, // 联机对战: the host's war events replayed on this board (src/war/play.js)
     faceToward: (u, x, z) => wv.faceToward(wv.views.get(u), new THREE.Vector3(x, 0, z)), // review captures and tests: turn a figure as if he marched that way
     facing: (u) => { const v = wv.views.get(u); return { row: v.frames?.[v.frame] ?? null, flip: v.flip }; },
     get activeSide() { return wv.mySide(); },

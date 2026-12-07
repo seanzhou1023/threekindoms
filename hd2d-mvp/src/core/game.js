@@ -165,7 +165,18 @@ export const factionName = (g, f) => {
   const who = g.factions[f].ruler ?? g.factions[f].fallen;
   return who != null ? name(who) : D.factions[f].name;
 };
-export const troopsOf = (g, c) => c.officers.reduce((a, id) => a + g.officers[id].soldiers, 0);
+export const troopsOf = (g, c) => c.officers.reduce((a, id) => a + (g.officers[id]?.soldiers ?? 0), 0);
+// Whether faction `f` currently has fresh intel on `cid` (own city, neutral city, co-op human ally, or scouted within 3 months).
+export function cityKnown(g, f, cid) {
+  const c = g?.cities?.[cid];
+  if (!c) return false;
+  if (c.faction === f || c.faction === NONE) return true;
+  if (f == null) return false;
+  if (isMultiplayer(g) && g.rules?.preset === 'coop' && isHuman(g, c.faction)) return true;
+  const now = g.year * 12 + g.month;
+  const at = isMultiplayer(g) ? (g.scoutedBy?.[f]?.[cid] ?? -1) : (g.scouted?.[cid] ?? -1);
+  return at >= now - 3;
+}
 // The table ends at 30 cities (13 books); a pack's realm past that keeps the last entry.
 export const books = (g, f) => D.rules.books[Math.min(citiesOf(g, f).length, D.rules.books.length - 1)];
 

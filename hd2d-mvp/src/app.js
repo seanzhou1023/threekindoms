@@ -38,6 +38,9 @@ import { suspend, peekSuspend, takeSuspend, dropSuspend, withSuspendLock } from 
 import { warFate } from './warreport.js';
 import { setupWar, occupyEmpty, resolveWar, loserQueue, winnerQueue, retreatOptions } from './core/warcore.js';
 import { Field, STRAT_INFO } from './core/field.js';
+import { Tactical } from './core/tactical.js';
+import { applyTacticalProjection } from './net/project.js';
+import { openOnlineLobby, createOnlineStatusBar } from './net/online_ui.js';
 import { $, $$, keyName, h, pressable, clear, root, layer, modal, message, toast, banner, officerRow, officerTable, pickOfficers, sliders, confirmBox, face, avatar, figure, blocking } from './ui.js';
 import { loadArt, classicPack, artSet, setArtSet, importArt, removeArt, artLost, ART_SETS, CLASSIC_ONLINE, onlineArt, nativeApp, downloadArt, cancelDownload } from './artset.js';
 import { MONTH_NAMES, SEASON_OF, WEATHER_OF } from './seasons.js';
@@ -219,18 +222,26 @@ const toggleHd2d = () => { post.setEnabled(!post.enabled); writeFlag(PREF.hd2d, 
 // null outside a war, or every `mode === war` check would pass and reach into a missing war map (思念漂泊凛冬@bilibili, D86: a
 // mouse leaving the canvas during the boot threw from war.hoverCell).
 let mode, g = null, sel = null, war = null;
-// Multiplayer viewer perspective & per-faction UI memory (Phase 1 Local Hotseat & Phase 2 Ready).
+// Multiplayer viewer perspective & per-faction UI memory (Phase 1 Local Hotseat & Phase 2 Online Multiplayer).
+let online = null; // active online session { host, client, hubs, cleanup, statusBar, unsubs }
+const isOnline = () => !!online;
 let lastConfirmedViewer = null;
 const poseByFaction = new Map(), selByFaction = new Map(), lastWhoByFaction = new Map(), lastMarkByFaction = new Map(), allyAskedTurn = new Map();
-const isMulti = (gs = g) => G.isMultiplayer(gs);
+const isMulti = (gs = g) => G.isMultiplayer(gs) || isOnline();
 const viewerOf = (gs = g) => {
   if (!gs) return 0;
+  if (isOnline() && gs === g) return online.client.myFaction ?? G.aliveHumans(gs)[0] ?? gs.player;
   if (Number.isInteger(gs.viewer) && gs.factions[gs.viewer]) return gs.viewer;
   if (G.isHuman(gs, gs.current) && gs.factions[gs.current]?.ruler != null) return gs.current;
   return G.aliveHumans(gs)[0] ?? gs.player;
 };
 function setViewer(f) {
-  if (!g || f == null || !g.factions[f]) return;
+  if (!g) return;
+  if (f == null || !g.factions[f]) {
+    Object.defineProperty(g, 'viewer', { value: null, writable: true, configurable: true, enumerable: false });
+    pad?.setSeatPad?.(null);
+    return;
+  }
   if (Number.isInteger(g.viewer) && g.viewer !== f && mode === strategy && document.body.dataset.screen === 'strategy') {
     poseByFaction.set(g.viewer, strategy.pose());
     if (sel != null) selByFaction.set(g.viewer, sel);
@@ -240,7 +251,7 @@ function setViewer(f) {
   pad?.setSeatPad?.(Number.isInteger(padIdx) ? padIdx : null);
 }
 const strictFog = () => isMulti() && g?.rules?.fogOfWar === 'strict' && g?.rules?.preset !== 'coop';
-const curtainOn = () => isMulti() && g?.rules?.preset !== 'coop' && !window.__noCurtain && G.aliveHumans(g).length > 1;
+const curtainOn = () => isMulti() && !isOnline() && g?.mode !== 'online' && g?.rules?.preset !== 'coop' && !window.__noCurtain && G.aliveHumans(g).length > 1;
 const seatBadge = (f, gs = g) => gs?.seats?.[f]?.name ?? null;
 function resetMultiUiMemory() {
   lastConfirmedViewer = null;
@@ -1855,6 +1866,7 @@ async function title() {
         begin(pick.record, true);
       } }, '读取记录') : null,
       h('button', { class: 'btn', onclick: () => { audio.unlock(); setup(); } }, '新的征程'),
+      h('button', { class: 'btn', onclick: () => { audio.unlock(); enterOnlineLobby(); } }, '联机对战', h('small', {}, '房间码公网直连 · 局域网联机')),
       // 数据包 is still exploration (not in 0.3.7's notes): the button shows only with ?packs, or while a pack is on so it can be turned off.
       packMenu() ? h('button', { class: 'btn', onclick: () => { audio.unlock(); pickPack(); } }, '数据包', h('small', {}, G.data().pack ? `${G.data().pack.name} · ${G.data().pack.version}` : '本体')) : null,
       shellQuit() ? h('button', { class: 'btn', onclick: () => quitGame() }, '退出游戏') : null],
@@ -1948,6 +1960,7 @@ async function setup() {
     modeBar.replaceChildren(
       h('button', { class: `btn ${!mpMode ? 'on' : ''}`, 'aria-pressed': String(!mpMode), onclick: () => { if (!mpMode) return; mpMode = false; mpBar.hidden = true; drawModes(); keep(rulers, drawRulers); syncStartBtn(); } }, '单人征战'),
       h('button', { class: `btn ${mpMode ? 'on' : ''}`, 'aria-pressed': String(mpMode), onclick: () => { if (mpMode) return; mpMode = true; if (ruler != null && !mpRulers.includes(ruler)) mpRulers = [ruler]; mpBar.hidden = false; drawModes(); drawMpBar(); keep(rulers, drawRulers); syncStartBtn(); } }, '同屏多人（2–7人）'),
+      h('button', { class: 'btn', onclick: () => enterOnlineLobby() }, '联机对战（房间码／局域网）'),
     );
   };
   const drawMpBar = () => {
@@ -2084,21 +2097,22 @@ function hud() {
   const sum = (k) => mine.reduce((a, c) => a + c[k], 0);
   const troops = mine.reduce((a, c) => a + G.troopsOf(g, c), 0);
   const turnF = g.current, sBadge = seatBadge(pf);
+  const myTurnNow = (!isOnline() || online.client.myFaction != null) && turnF === pf;
   clear();
   root().append(
     sysButtons(),
     h('div', { class: 'panel topbar' },
       h('span', { class: 'date' }, `${g.year}年 ${g.month + 1}月`, h('span', { class: `season s${Math.floor(g.month / 3)}`, title: `${MONTH_NAMES[g.month]}　${WEATHER_OF(g.month)}` }, SEASON_OF(g.month), h('small', {}, WEATHER_OF(g.month)))),
       // the words sit in their own spans: a phone puts them away (src/phone.css), which it cannot do to bare text (D88)
-      h('span', { class: 'who turn' }, h('i', { class: 'dot', style: { background: colorOf(turnF ?? pf) } }), h('span', {}, turnF === pf ? `${sBadge ? `${sBadge}·` : ''}${name(g.factions[pf].ruler)}的回合` : turnF == null ? '准备中' : `${factionName(turnF)}军行动中`)),
-      turnF === pf ? h('span', { class: 'who' }, h('span', {}, '命令书'), bookPips(pf), h('b', {}, g.books)) : null,
+      h('span', { class: 'who turn' }, h('i', { class: 'dot', style: { background: colorOf(turnF ?? pf) } }), h('span', {}, isOnline() && online.client.myFaction == null ? `观战中 · ${turnF != null ? `${factionName(turnF)}行动` : '准备中'}` : myTurnNow ? `${sBadge ? `${sBadge}·` : ''}${name(g.factions[pf].ruler)}的回合` : turnF == null ? '准备中' : `${factionName(turnF)}军行动中`)),
+      myTurnNow ? h('span', { class: 'who' }, h('span', {}, '命令书'), bookPips(pf), h('b', {}, g.books)) : null,
       // two groups, one line on a wide screen (.resg is display: contents); a narrow phone puts 金 米 under 城 将 兵 (D88)
       h('span', { class: 'res' }, h('span', { class: 'resg' }, h('span', {}, '城 ', h('b', {}, mine.length)), h('span', {}, '将 ', h('b', {}, mine.reduce((a, c) => a + c.officers.length, 0))),
         h('span', { 'data-k': '兵' }, '兵 ', h('b', {}, troops))), h('span', { class: 'resg' }, h('span', { 'data-k': '金' }, '金 ', h('b', {}, sum('gold'))), h('span', { 'data-k': '米' }, '米 ', h('b', {}, sum('rice'))))),
       h('span', { class: 'tbtns' }, h('button', { class: `btn roadsbtn ${strategy.roadsOn ? 'on' : ''}`, 'aria-pressed': String(strategy.roadsOn), title: '道路总览：加亮全部道路，城名全部常显（G）', 'data-pad': 'view', onclick: toggleRoads }, '道路', h('kbd', { class: 'pad-only' })),
       h('button', { class: `btn terrbtn ${strategy.territoryOn && strategy.territoryOnly == null ? 'on' : ''}`, 'aria-pressed': String(strategy.territoryOn && strategy.territoryOnly == null), title: '势力范围：按归属给地面着色', onclick: toggleTerritory }, '势力'),
       h('button', { class: 'btn wikibtn', title: '人物志：查询武将的所属、所在与出仕来历（R）', 'data-pad': 'x', onclick: () => roster() }, '人物志', h('kbd', { class: 'pad-only' }))),
-      turnF === pf ? h('span', { class: 'record-hints', 'aria-label': '手柄存读档快捷键' }) : null),
+      myTurnNow ? h('span', { class: 'record-hints', 'aria-label': '手柄存读档快捷键' }) : null),
     // The faction standings over the log (阿拉神丁@qq, 2026-11-19): they stay put however long the log grows. A ruler there is a
     // button: his 势力范围 alone on the map (territoryOf); the log folds to its newest line, as last left (PREF.logFold).
     h('div', { class: 'rightcol' },
@@ -2112,7 +2126,8 @@ function hud() {
   );
   syncPadHints();
   if (sel != null) cityPanel(sel);
-  if (turnF === pf && !g.over) root().append(h('div', { class: 'endturn' }, h('button', { class: 'btn', 'data-pad': 'y-hold', onclick: endTurn }, '结束本月行动', h('kbd', { class: 'pad-only' }))));
+  if (myTurnNow && !g.over && (!isOnline() || !online.client.liveWar)) root().append(h('div', { class: 'endturn' }, h('button', { class: 'btn', 'data-pad': 'y-hold', onclick: endTurn }, '结束本月行动', h('kbd', { class: 'pad-only' }))));
+  online?.statusBar?.update?.();
   placeStrategyHud();
 }
 // The strategy HUD's panels make way for each other at any window size (feedback D47, 2026-11-12: at the 1024×600 the
@@ -2408,15 +2423,7 @@ function cityStats(c) {
 }
 
 // What the player knows of a city: all of his own and of an empty one; of a rival's, what 侦察 found this month or the three before.
-const cityKnown = (cid, f = viewerOf()) => {
-  const c = g.cities[cid];
-  if (!c) return false;
-  if (c.faction === f || c.faction === NONE) return true;
-  if (isMulti() && g.rules?.preset === 'coop' && G.isHuman(g, c.faction)) return true;
-  const now = g.year * 12 + g.month;
-  const at = isMulti() ? (g.scoutedBy?.[f]?.[cid] ?? -1) : (g.scouted?.[cid] ?? -1);
-  return at >= now - 3;
-};
+const cityKnown = (cid, f = isOnline() ? online.client.myFaction : viewerOf()) => G.cityKnown(g, f, cid);
 const officerMasked = (id) => {
   if (!strictFog() || g.officers[id]?.status !== G.SERVING) return false;
   const c = G.officerCity(g, id);
@@ -2424,7 +2431,7 @@ const officerMasked = (id) => {
 };
 function cityPanel(cid) {
   if (cid !== tabCity) { tab = '城'; tabOpen = false; cmdFocus = null; tabCity = cid; } // the command menu's group, and its list closed (below)
-  const vf = viewerOf(), c = g.cities[cid], dc = D.cities[cid], own = c.faction === vf, f = D.cities[cid].facilities;
+  const vf = viewerOf(), c = g.cities[cid], dc = D.cities[cid], own = mineCity(cid), f = D.cities[cid].facilities;
   const showDetail = cityKnown(cid, vf);
   const ruler = c.faction !== NONE ? g.factions[c.faction].ruler : null;
   const details = [
@@ -2450,7 +2457,7 @@ function cityPanel(cid) {
     h('div', { class: 'roster' }, ...(showDetail ? c.officers : []).map((id, i) => officerRow(g, id, { extra: id === ruler ? '君主' : i === 0 ? '太守' : null, onclick: () => officerCard(id) }))),
   );
   root().append(panel);
-  if (own && g.current === vf && !g.over) root().append(commandDock(cid));
+  if (own && g.current === vf && !g.over && (!isOnline() || !online.client.liveWar)) root().append(commandDock(cid));
 }
 
 // Officer sheet: portrait, attribute meters (0–100), troops, gear.
@@ -2949,6 +2956,20 @@ function showDeltas(cid, before) {
 async function runCommand(cid, act) {
   const vf = viewerOf();
   if (busy || !endPlayer || g.over || g.current !== vf || $('.handoff-curtain')) return;
+  if (isOnline()) {
+    if (online.client.myFaction == null || online.client.liveWar) return;
+    busy = true;
+    try {
+      const before = snapshot(cid);
+      curAct = act;
+      try { await onlineCommand(cid, act); } finally { curAct = null; }
+      if (g && !war && document.body.dataset.screen === 'strategy') {
+        strategy.refresh(g); hud();
+        if (g.cities[cid]) showDeltas(cid, before);
+      }
+    } finally { busy = false; document.body.classList.remove('handoff'); }
+    return;
+  }
   busy = true;
   try {
     const before = snapshot(cid);
@@ -3588,9 +3609,10 @@ function warUi(field) {
       $('.warbar')?.remove();
       root().prepend(h('div', { class: 'panel warbar' },
         h('span', { class: 'day' }, `${s.city}之战　第${s.day}日/${s.max}`),
-        h('span', { class: `turn ${s.deploying ? 'deploy' : s.myTurn ? 'mine' : 'theirs'}` }, s.deploying ? '布阵中' : s.myTurn ? '我军行动' : '敌军行动'),
+        h('span', { class: `turn ${s.spectator ? 'theirs' : s.deploying ? 'deploy' : s.myTurn ? 'mine' : 'theirs'}` }, s.spectator ? '联机观战中' : s.deploying ? '布阵中' : s.myTurn ? '我军行动' : '敌军行动'),
         h('span', { class: 'side me' }, `${s.me.name}(${s.me.role})`, '机动力', h('b', {}, s.me.pool), `兵${s.me.troops} 米${s.me.rice} 金${s.me.gold}`),
         h('span', { class: 'side foe' }, `${s.foe.name}`, '机动力', h('b', {}, s.foe.pool), `兵${s.foe.troops} 米${s.foe.rice}`),
+        s.spectator && online ? h('button', { class: 'btn viewmode', onclick: () => online.leaveSpectate?.() }, '退出观战') : null,
         warFlat ? h('button', { class: 'btn viewmode', title: '本场是平面战场，点此查看原因与如何换回3D战场', onclick: flatInfo }, '平面战场') : null));
       if (!$('.logbox')) root().append(h('div', { class: 'panel logbox' }), sysButtons());
       $('.wardock')?.remove();
@@ -3619,9 +3641,13 @@ function warUi(field) {
     learnStrategies: ({ id, names }) => message('计略', `<strong>${name(id)}学会了新的计略</strong><br>${names.join('、')}`, id, 'joy'),
     deploy(on) {
       $('.deploybtn')?.remove();
-      if (on) root().append(h('div', { class: 'panel deploybtn' },
-        h('div', {}, h('b', {}, '布阵'), h('p', { class: 'hint' }, pad.active ? padText((k) => `光标选我军武将按 ${k('a')}，再到绿色格按 ${k('a')} 放置。`) : '点选我军武将，再点绿色格放置。', h('br'), '地形不限，开战后不能再调整。')),
-        h('button', { class: 'btn primary', 'data-pad': 'y-hold', onclick: () => war?.finishDeploy() }, '布阵完成', h('kbd', { class: 'pad-only' }))));
+      if (on === 'waiting') {
+        root().append(h('div', { class: 'panel deploybtn' }, h('div', {}, h('b', {}, '等待布阵'), h('p', { class: 'hint' }, '等待对方完成战前布阵…'))));
+      } else if (on) {
+        root().append(h('div', { class: 'panel deploybtn' },
+          h('div', {}, h('b', {}, '布阵'), h('p', { class: 'hint' }, pad.active ? padText((k) => `光标选我军武将按 ${k('a')}，再到绿色格按 ${k('a')} 放置。`) : '点选我军武将，再点绿色格放置。', h('br'), '地形不限，开战后不能再调整。')),
+          h('button', { class: 'btn primary', 'data-pad': 'y-hold', onclick: () => war?.finishDeploy() }, '布阵完成', h('kbd', { class: 'pad-only' }))));
+      }
     },
     warUnit(info) {
       const was = document.activeElement?.closest?.('.actpanel') ? document.activeElement.dataset : null; // the row the keys were on
@@ -4217,7 +4243,7 @@ async function showEvent(e) {
 
 
 // ---------- io bridge for the rules core ----------
-const mineCity = (cid) => g.cities[cid]?.faction === viewerOf();
+const mineCity = (cid) => (!isOnline() || online.client.myFaction != null) && g.cities[cid]?.faction === viewerOf();
 const io = {
   async event(e) {
     // the 战略中 plaque steps aside while an event has the screen (it sits where the message box opens)
@@ -4305,9 +4331,15 @@ const qualityIdle = () => !!g && ((mode === strategy && document.body.dataset.sc
 quality.watch(qualityIdle);
 async function endTurn() {
   const vf = viewerOf();
-  if (commandOpen() || g.current !== vf || $('.handoff-curtain')) return;
+  if (commandOpen() || g.current !== vf || $('.handoff-curtain') || (isOnline() && online.client.myFaction == null)) return;
   if (!(await confirmBox('结束本月行动', `还剩 ${g.books} 张命令书，确定结束本月行动吗？`))) return;
   if (busy || mapPick || g.current !== vf) return;
+  if (isOnline()) {
+    endPlayer = null;
+    await online.client.stratCmd('endTurn');
+    hud();
+    return;
+  }
   g.endTurn = true; const f = endPlayer; endPlayer = null; f?.();
 }
 
@@ -4361,14 +4393,679 @@ async function quickTactical(aId = 38, dId = 51, terrain = 2, { month = g?.month
   const res = await runTactical({ battle, hs: human, looks, troopLooks, view: tview, duel: duelStage(), audio, face, name, D, banner, message, profiles: battleProfiles, warm: () => prewarm(tview) });
   document.body.classList.remove('cine'); return res;
 }
-window.__game = { qualityIdle, get g() { return g; }, get viewer() { return viewerOf(); }, setViewer, handoffCurtain, get mode() { return document.body.dataset.screen; }, io, G, audio, strategy, tview, get war() { return war; }, get warNav() { return warNav; }, get warRoster() { return warRoster; }, pad: { get state() { return { zone: (z => z instanceof Element ? z.className || z.tagName : z)(padZone()), cur: { ...cur, hit: undefined }, input: document.body.dataset.input, family: pad.family, confirm: pad.confirm }; } }, debug: { renderer, quality, hud: () => hud(), addLog: (x) => addLog(x), cycleDock: (d) => commandDock.cycle?.(d), holdCommand: (on) => { busy = !!on; }, setupWar, fieldWar, cutIn, quickTactical, settleMenu, duelView: dview, post, show: (k) => setMode({ strategy, tview, dview }[k]) } };
+// ---------- Online Multiplayer Session & War/Skirmish Sync (Phase 2) ----------
+async function spendOnline(res, cid, sub, voice) {
+  if (!res) return;
+  const book = res.ok && !res.noBook;
+  const k = book ? cueFor(curAct, sub) : null, cue = () => { if (k) audio.cue(k); };
+  if (book && !res.plain) commandDock.hide?.();
+  if (!(book && !res.plain && (await cmdVignette(caption(res), cid, sub, cue, res.part ?? (res.failed ? 'attempt' : undefined), res.books ?? 1)))) {
+    cue();
+    if (!voice && !res.quiet) toast(res.ok ? `<strong>${res.msg}</strong>` : `<em>${res.msg}</em>`);
+  } else if (res.lines?.length > 3 && !voice) toast(`<strong>${res.msg}</strong>`, 6000);
+  addLog(`${cityName(cid)}：${res.msg}`);
+  strategy.refresh(g); hud();
+  if (voice) await message(voice.title, voice.text ?? res.msg, voice.who, voice.mood);
+}
+
+function onlineTroopsDialog(cid) {
+  return modal('分兵', (close) => {
+    const list = h('div', {}), top = h('p', { class: 'hint' });
+    const stepAssign = async (id, delta, times = 1) => {
+      await online.client.stratCmd('assignTroops', { cid, id, delta, times });
+      g = online.client.g;
+      draw();
+    };
+    const draw = () => {
+      const c = g.cities[cid];
+      top.innerHTML = `预备兵 <b>${c.reserve}</b>　每将最多1000兵　（不消耗命令书）`;
+      list.replaceChildren(...c.officers.map((id) => h('div', { class: 'row' },
+        h('span', { style: { minWidth: '80px', fontWeight: 600 } }, name(id)),
+        h('button', { class: 'btn', onclick: () => stepAssign(id, -1, 1) }, '−100'),
+        h('span', { class: 'val' }, g.officers[id].soldiers),
+        h('button', { class: 'btn', onclick: () => stepAssign(id, 1, 1) }, '+100'),
+        h('button', { class: 'btn', onclick: () => stepAssign(id, 1, 10) }, '补满'),
+        h('button', { class: 'btn', title: '把兵全部退回预备兵（预备兵最多10000）', onclick: () => stepAssign(id, -1, 11) }, '清空'),
+        h('small', { class: 'hint' }, `${g.officers[id].army}军 武${g.officers[id].war}`))));
+    };
+    draw();
+    return [top, list, h('div', { class: 'foot' }, h('button', { class: 'btn primary', onclick: () => { close(true); strategy.refresh(g); hud(); } }, '完成'))];
+  });
+}
+
+async function onlineCommand(cid, act) {
+  const client = online.client, vf = client.myFaction;
+  if (vf == null || !g?.cities[cid]) return;
+  const c = g.cities[cid], f = D.cities[cid].facilities;
+  const near = (pred) => G.roads(cid).filter((n) => pred(g.cities[n]));
+  const rpc = async (op, args = {}) => {
+    const r = await client.stratCmd(op, { cid, ...args });
+    if (client.g) g = client.g;
+    if (!r.ok && r.error) toast(`<em>${r.error}</em>`, 3000);
+    return r;
+  };
+
+  switch (act) {
+    case '开发': {
+      const was = devField, FIELD = { land: '土地', industry: '产业', pop: '人口' };
+      const field = await modal('开发', (close) => [h('div', { class: 'cities' }, ...Object.entries(FIELD).map(([k, t]) => h('button', { class: 'btn', 'data-k': k, onclick: () => { devField = k; close(k); } }, `${t}（${k === 'pop' ? c.pop * 100 : c[k]}）`, k === was ? h('i', { class: 'lasttag' }) : null))),
+        PHONE ? h('div', { class: 'foot' }, h('button', { class: 'btn', onclick: () => close(null) }, '取消')) : null],
+        { focus: (box) => (was ? box.querySelector(`[data-k="${was}"]`) : null) });
+      if (!field) return;
+      const id = await executor(c, '选择执行的武将（智力影响费用与成效）'); if (id == null) return;
+      const pc = await rpc('preCost', { kind: 'dev', id }); if (!pc.ok) return;
+      const n = await confirmRun('开发', `${name(id)} 开发${FIELD[field]}`, pc.cost, G.devCostRange(g, id), c.gold); if (!n) return;
+      const out = await rpc('develop', { id, field, n });
+      if (out.ok) await spendOnline(out.res, cid, field);
+      return;
+    }
+    case '防灾': {
+      const id = await executor(c, '选择执行的武将'); if (id == null) return;
+      const pc = await rpc('preCost', { kind: 'prevent', id }); if (!pc.ok) return;
+      const n = await confirmRun('防灾', `${name(id)} 修筑堤防`, pc.cost, G.disasterCostRange(g, id), c.gold); if (!n) return;
+      const out = await rpc('prevent', { id, n });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+    case '调遣': {
+      const dests = near((n) => (n.faction === vf || n.faction === NONE) && n.officers.length < 10);
+      if (!dests.length) return toast('<em>没有可调往的相邻城市</em>');
+      const to = await pickCityMap('调遣到哪座城池？', dests, (n) => `${g.cities[n].officers.length}/10`, { list: false }); if (to == null) return;
+      const room = 10 - g.cities[to].officers.length;
+      const ids = await pickOfficers(g, `选择调往${cityName(to)}的武将（还可进 ${room} 人）`, c.officers, { max: Math.min(room, c.officers.length) }); if (!ids?.length) return;
+      if (!(await sure('调遣', `${ids.map(name).join('、')} 调往${cityName(to)}${ids.length === c.officers.length ? `，${cityName(cid)}将成为空城` : ''}。`))) return;
+      const out = await rpc('moveOfficers', { to, ids });
+      if (out.ok) { await spendOnline(out.res, cid); if (out.res?.ok && !g.cities[cid].officers.length) { sel = to; hud(); } }
+      return;
+    }
+    case '搜索': {
+      const id = await executor(c, '派谁去搜索？'); if (id == null) return;
+      const n = await confirmCount('搜索', g.books, (k) => (k === 1 ? `${name(id)} 在${cityName(cid)}寻访人才与钱粮。（消耗一张命令书）`
+        : `${name(id)} 在${cityName(cid)}寻访人才与钱粮，最多 ${k} 次（每次一张命令书）；遇到人才即停，由您决定是否录用。`)); if (!n) return;
+      const out = await rpc('search', { id, n }); if (!out.ok) return;
+      const run = out.run, res = run.last, many = run.books > 1;
+      const met = res.joined != null || res.offer != null || res.refused != null, got = B.foundText(run.found);
+      const before = !many ? '' : met ? `前 ${run.books - 1} 次${got ? `发现了${got}` : '一无所获'}；第 ${run.books} 次：` : '';
+      if (res.offer != null) {
+        const cue = () => audio.cue(cueFor('搜索'));
+        if (!(await cmdVignette(`${before}${name(res.offer)} 求见`, cid, undefined, cue, 7, run.books))) cue();
+        strategy.refresh(g); hud();
+        await message('搜索', `${before}发现了一位颇有可取之处的武将——${name(res.offer)}。`, id, 'joy');
+        const ok = await confirmBox('求仕', `${name(res.offer)}愿意出仕，但要求 ${res.price} 金。是否支付？`);
+        const hOut = await rpc('hire', { pay: !!ok });
+        if (ok && hOut.res) { await spendOnline(hOut.res, cid); if (hOut.res.ok) await message('出仕', `${name(res.offer)}加入了我军。`, res.offer, 'joy'); }
+        else await spendOnline({ ok: true, msg: `${name(res.offer)}离去了`, noBook: true }, cid);
+        return;
+      }
+      if (many && !met) {
+        const msg = `搜索 ${run.books} 次：${got ? `发现了${got}` : '什么也没有找到'}`;
+        await spendOnline({ ok: true, books: run.books, msg, part: 'attempt' }, cid, undefined, got
+          ? { title: '搜索', text: `${run.books} 次寻访，共发现了${got}。`, who: id, mood: 'joy' }
+          : { title: '搜索', text: `寻访了 ${run.books} 次，很遗憾，什么也没找到。`, who: id, mood: 'grief' });
+        return;
+      }
+      await spendOnline({ ...res, books: run.books, msg: `${before}${res.msg}`, part: res.joined != null ? undefined : res.refused != null ? 5 : 'attempt' }, cid, undefined, res.joined != null ? null
+        : res.refused != null ? { title: '搜索', text: '我还没有侍奉他人的打算，今天就请回吧。', who: res.refused, mood: 'calm' }
+        : res.msg === '什么也没有找到' ? { title: '搜索', text: '很遗憾，什么也没找到。', who: id, mood: 'grief' }
+        : { title: '搜索', text: `${res.msg}。`, who: id, mood: 'joy' });
+      if (res.joined != null) await message('出仕', `${before}${res.msg}`, res.joined, 'joy');
+      return;
+    }
+    case '记录': {
+      if (!online.host) return toast('<em>联机进度由房主统一保存（房主可在记录栏存档续战）</em>', 3500);
+      const n = await pickSlot('save', G.saves(), g.slot); if (!n) return;
+      const canon = online.host.exportSave();
+      const ok = canon ? G.save(canon, n) : false;
+      return spendOnline({ ok, noBook: true, msg: ok ? `已将联机进度记录于记录${SLOT_NAMES[n - 1]}` : '记录失败' }, cid);
+    }
+    case '快捷记录': {
+      if (!online.host) return toast('<em>联机进度由房主统一保存</em>', 3000);
+      const canon = online.host.exportSave();
+      const ok = canon ? G.saveQuick(canon) : false;
+      return spendOnline({ ok, noBook: true, plain: true, msg: ok ? '联机快捷存档成功' : '记录失败' }, cid);
+    }
+    case '出阵': {
+      const targets = G.roads(cid).filter((n) => g.cities[n].faction !== vf);
+      if (!targets.length) return toast('<em>没有相邻的敌城或空城</em>');
+      const to = await pickCityMap('进攻哪座城？', targets, (n) => (g.cities[n].faction === NONE ? '空城' : factionName(g.cities[n].faction)), { list: false });
+      if (to == null) return;
+      const t = g.cities[to];
+      if (t.faction !== NONE && g.factions[vf].alliance[t.faction] > 0) return toast('<em>与该势力有同盟</em>　可在「谋 → 同盟」中废除', 4000);
+      const ids = await pickOfficers(g, `出阵${cityName(to)}：选择武将（最多10人）`, c.officers, { max: Math.min(10, c.officers.length),
+        summary: (s) => { const tr = (xs) => xs.reduce((a, id) => a + g.officers[id].soldiers, 0), stay = c.officers.filter((id) => !s.includes(id));
+          return `出阵兵力 <b>${tr(s)}</b>　留守 ${stay.length ? `${stay.length}将 ${tr(stay)}兵` : '<em>无（空城）</em>'}`; } });
+      if (!ids?.length) return;
+      const lead = c.officers.find((id) => ids.includes(id)), byRuler = ids.length > 1 && G.isRuler(g, lead);
+      const cmd = ids.length === 1 || byRuler ? lead : (await pickOfficers(g, '任命总大将（总大将败走则全军败北）', ids))?.[0];
+      if (cmd == null) return;
+      const v = await sliders('携带军资', [{ key: 'gold', label: '金', min: 0, max: c.gold, step: 10, value: Math.min(c.gold, 100) }, { key: 'rice', label: '米', min: 0, max: c.rice, step: 10, value: Math.min(c.rice, ids.length * 150) }],
+        { note: '米尽即败北；金用于战场村落（买米、治疗），米店也可卖米换金。', ok: '出阵' });
+      if (!v) return;
+      const cue = () => audio.cue('cue-sortie');
+      commandDock.hide?.();
+      if (!(await cmdVignette(null, cid, undefined, cue))) cue();
+      addLog(`${byRuler ? '君主亲征：' : ''}${name(cmd)} 率 ${ids.length} 将出阵${cityName(to)}`);
+      const out = await rpc('expedition', { to, ids, commander: cmd, gold: v.gold, rice: v.rice });
+      if (out.emptyOccupied) {
+        strategy.refresh(g); sel = to; strategy.select(to);
+        await banner(`占领${cityName(to)}`, colorOf(vf));
+        addLog(`<strong>无血占领${cityName(to)}</strong>`);
+        hud();
+      }
+      return;
+    }
+    case '征兵': {
+      const max = G.conscriptMax(c); if (!max) return toast('<em>金不足或预备兵已满</em>');
+      const { cap, have, need } = G.conscriptNeed(g, c), want = Math.ceil(need / 100);
+      const short = !need ? `城中${c.officers.length}将可带兵 ${cap}，现有 ${have}（含预备兵 ${c.reserve}），兵力已足，无需再征。`
+        : `城中${c.officers.length}将可带兵 ${cap}，现有 ${have}（含预备兵 ${c.reserve}），还需征兵 <b>${need}</b>。`;
+      const v = await sliders('征兵', [{ key: 'n', label: '百人', min: 1, max, value: need ? Math.min(max, want) : Math.min(max, 5), unit: '每百人 20 金 · 进预备兵' }], { note: short }); if (!v) return;
+      const out = await rpc('conscript', { n: v.n, keepTurnForAssign: true });
+      if (out.ok) {
+        await spendOnline(out.res, cid);
+        await onlineTroopsDialog(cid);
+        await rpc('finishConscriptAssign', {});
+      }
+      return;
+    }
+    case '分兵': return onlineTroopsDialog(cid);
+    case '侦察': {
+      if (!(await sure('侦察', '开始侦察，可连续查看各城。'))) return;
+      const st = await rpc('scoutStart', {}); if (!st.ok) return;
+      await spendOnline({ ok: true, msg: '开始侦察各城', quiet: true }, cid);
+      const askEnd = () => confirmBox('结束侦察', '结束本次侦察？已消耗的命令书不会返还。');
+      if (!PHONE) {
+        await pickCityMap('侦察中', g.cities.map((x) => x.id), undefined, { list: false, note: '情报显示在左侧',
+          session: { end: '结束侦察', esc: askEnd, keep: '.citypanel', pick: async (t, note) => {
+            await rpc('scoutLook', { target: t });
+            sel = t; strategy.select(t); hud();
+            note(`${cityName(t)}的情报在左侧`);
+          } } });
+      } else {
+        while (true) {
+          const target = await pickCityMap('侦察哪座城？', g.cities.map((x) => x.id), undefined, { list: false });
+          if (target == null) { if (await askEnd()) break; continue; }
+          await rpc('scoutLook', { target });
+          sel = target; strategy.select(target); hud();
+          if (!(await scoutCity(target))) break;
+        }
+      }
+      await rpc('scoutEnd', {});
+      hud();
+      return;
+    }
+    case '任命': {
+      const id = await executor(c, '任命太守'); if (id == null) return;
+      const out = await rpc('appoint', { id });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+    case '运输': {
+      const dests = near((n) => n.faction === vf); if (!dests.length) return toast('<em>没有相邻的己方城市</em>');
+      const to = await pickCityMap('运往哪座城？', dests, undefined, { list: false }); if (to == null) return;
+      const b = g.cities[to];
+      const v = await sliders('运输', [{ key: 'gold', label: '金', min: 0, max: Math.min(c.gold, 9999 - b.gold), step: 10 }, { key: 'rice', label: '米', min: 0, max: Math.min(c.rice, 9999 - b.rice), step: 10 }, { key: 't', label: '宝', min: 0, max: Math.min(c.treasure, 99 - b.treasure) }], { validate: (x) => x.gold + x.rice + x.t > 0 }); if (!v) return;
+      const out = await rpc('transport', { to, gold: v.gold, rice: v.rice, t: v.t });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+    case '赏赐': {
+      const id = await executor(c, '赏赐哪位武将？（忠诚90以上无法赏赐）'); if (id == null) return;
+      if (g.officers[id].loyalty >= 90) return toast('<em>忠诚已高，无需赏赐</em>');
+      const kind = await modal('赏赐', (close) => [h('div', { class: 'cities' }, h('button', { class: 'btn', disabled: c.gold < 10, onclick: () => close('gold') }, '赏金'), h('button', { class: 'btn', disabled: c.treasure < 1, onclick: () => close('t') }, '赐宝'))]); if (!kind) return;
+      const treasure = kind === 't';
+      const v = treasure ? { gold: 0 } : await sliders('赏金', [{ key: 'gold', label: '金', min: 10, max: Math.min(100, Math.floor(c.gold / 10) * 10), step: 10, value: 50 }], {}); if (!v) return;
+      const gift = treasure ? '宝物一件' : `金 ${v.gold}`;
+      const pool = c.officers.filter((x) => x !== id && !G.isRuler(g, x) && g.officers[x].loyalty < 90);
+      const run = await confirmBatch(treasure ? '赐宝' : '赏金', id, { pool, tag: (x) => `忠诚 ${g.officers[x].loyalty}`, until: '赏到忠诚90为止',
+        plan: (ids, until) => { const n = ids.reduce((a, x) => a + Math.min(g.books, B.rewardNeed(g, cid, x, { gold: v.gold, treasure, until })), 0); return treasure ? { books: n, treasure: n } : { books: n, gold: n * v.gold }; },
+        what: (ids, until) => (ids.length === 1 && !until ? `赐${gift}给${name(id)}。` : `赐${ids.map(name).join('、')}${until ? '，每人赏到忠诚90为止' : '，每人一次'}，每次${gift}。`) });
+      if (!run) return;
+      const out = await rpc('reward', { ids: run.ids, gold: v.gold, treasure, until: run.until });
+      if (out.ok) await spendOnline(out.res, cid, undefined, { title: '赏赐', who: out.res?.lines?.[0]?.id ?? id, mood: 'joy' });
+      return;
+    }
+    case '赈济': {
+      const v = await sliders('赈济', [{ key: 'gold', label: '金', min: 0, max: Math.min(100, Math.floor(c.gold / 10) * 10), step: 10 }, { key: 'rice', label: '米', min: 0, max: Math.min(100, Math.floor(c.rice / 10) * 10), step: 10 }], { note: '提高统治度，效果取决于太守的人德。', validate: (x) => x.gold + x.rice > 0 }); if (!v) return;
+      const each = [v.gold && `金 ${v.gold}`, v.rice && `米 ${v.rice}`].filter(Boolean).join('、');
+      const max = Math.min(v.gold ? Math.floor(c.gold / v.gold) : Infinity, v.rice ? Math.floor(c.rice / v.rice) : Infinity);
+      const n = await confirmCount('赈济', max, (k) => (k === 1 ? `以${each}赈济百姓。` : `赈济 ${k} 次，每次${each}，共用 ${k} 张命令书；统治度到100即停。`)); if (!n) return;
+      const out = await rpc('charity', { gold: v.gold, rice: v.rice, n });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+    case '买米': case '卖米': {
+      const [sell, buy] = D.cities[cid].rice_rate;
+      if (!f.market || !(act === '买米' ? buy : sell)) return toast('<em>此城没有市集</em>');
+      const max = act === '买米' ? Math.min(Math.ceil((c.gold * buy) / 100), 9999 - c.rice) : c.rice;
+      const v = await sliders(act, [{ key: 'q', label: '米', min: 1, max, step: 1, value: Math.min(max, 100) }], { note: act === '买米' ? `100金可买米 ${buy}` : `卖100米得金 ${sell}` }); if (!v) return;
+      const out = await rpc(act === '买米' ? 'buyRice' : 'sellRice', { q: v.q });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+    case '卖宝': {
+      if (!c.treasure) return toast('<em>没有宝物</em>');
+      const v = await sliders('卖宝', [{ key: 'n', label: '件', min: 1, max: c.treasure }], { note: '每件100金' }); if (!v) return;
+      const out = await rpc('sellTreasure', { n: v.n });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+    case '医馆': {
+      if (!f.hospital) return toast('<em>此城没有医馆</em>');
+      const hurt = c.officers.filter((id) => g.officers[id].hp < G.maxHp(g.officers[id])); if (!hurt.length) return toast('没有负伤的武将');
+      const who = await executor(c, '治疗哪位武将？（50金）', hurt); if (who == null) return;
+      const hp = (id) => `体力 ${g.officers[id].hp}/${G.maxHp(g.officers[id])}`;
+      const run = await confirmBatch('医馆', who, { pool: hurt.filter((id) => id !== who), tag: hp, until: '治到满为止',
+        plan: (ids, until) => { const n = ids.reduce((a, id) => a + B.healNeed(g, id, until), 0); return { books: n, gold: 50 * n }; },
+        what: (ids, until) => (ids.length === 1 && !until ? `为${name(who)}治伤，需要金 50。` : `为${ids.map(name).join('、')}治伤，${until ? '每人治到体力满为止' : '每人一次'}，每次金 50。`) });
+      if (!run) return;
+      const out = await rpc('heal', { ids: run.ids, until: run.until });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+    case '书馆': {
+      if (g.noStudy) return toast(`<em>${G.NO_STUDY}</em>`);
+      if (!f.school) return toast('<em>此城没有书馆</em>');
+      const ok = c.officers.filter((id) => g.officers[id].int < 80); if (!ok.length) return toast('没有可以学习的武将');
+      const who = await executor(c, '谁去学习？（智力80以下）', ok); if (who == null) return;
+      const run = await confirmBatch('书馆', who, { pool: ok.filter((id) => id !== who), tag: (id) => `智力 ${g.officers[id].int}`, until: '学到智力80为止',
+        plan: (ids, until) => ids.map((id) => B.studyNeed(g, id, until)).reduce((a, x) => ({ books: a.books + x.n, gold: a.gold + x.gold }), { books: 0, gold: 0 }),
+        what: (ids, until) => (ids.length === 1 && !until ? `${name(who)} 入书馆学习，需要金 ${G.studyFee(g.officers[who].int)[0]}。`
+          : `${ids.map(name).join('、')} 入书馆学习，${until ? '每人学到智力80为止' : '每人一次'}。`) });
+      if (!run) return;
+      const out = await rpc('study', { ids: run.ids, until: run.until });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+    case '同盟': {
+      const facs = g.factions.filter((x) => x.ruler != null && x.id !== vf).map((x) => x.id);
+      const ally = (x) => g.factions[vf].alliance[x];
+      const target = await modal('同盟：选择势力', (close) => [h('div', { class: 'cities' }, ...facs.map((x) => h('button', { class: 'btn', onclick: () => close(x) }, h('i', { class: 'dot', style: { background: colorOf(x), display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', marginRight: '6px' } }), `${factionName(x)}${seatBadge(x) ? `（${seatBadge(x)}）` : ''}（${G.citiesOf(g, x).length}城）${ally(x) ? ` 同盟中${ally(x)}月 · 可废除` : ' · 可结盟'}`)))]);
+      if (target == null) return;
+      if (ally(target)) {
+        if (!(await sure('废除同盟', `与${factionName(target)}的同盟还剩${ally(target)}个月。废除后即可进攻${factionName(target)}的城池。`))) return;
+        const out = await rpc('breakAlliance', { target });
+        if (out.ok) await spendOnline(out.res, cid);
+        return;
+      }
+      if (G.isHuman(g, target)) {
+        const id = await executor(c, '派谁出使结盟？'); if (id == null) return;
+        const v = await sliders('同盟礼金', [
+          { key: 'gold', label: '金', min: 0, max: c.gold, step: 10, value: Math.min(c.gold, 100) },
+          { key: 'rice', label: '米', min: 0, max: c.rice, step: 10, value: 0 },
+        ], { note: `向在线玩家 ${factionName(target)} 提议缔结 12 个月同盟（对方有 15 秒回复时间；消耗 1 张命令书）。`, ok: '遣使' });
+        if (!v) return;
+        const gift = [v.gold ? `金 ${v.gold}` : null, v.rice ? `米 ${v.rice}` : null].filter(Boolean).join('、') || '不附礼金';
+        if (!(await sure('同盟', `派${name(id)}出使${factionName(target)}（${gift}）。`))) return;
+        toast(`<strong>使者已出发，等待 ${factionName(target)} 回复盟约（15秒）…</strong>`, 5000);
+        const out = await rpc('humanAlliance', { actor: id, target, gold: v.gold, rice: v.rice });
+        if (!out.ok) return;
+        if (!out.accepted) {
+          await message('同盟', `很遗憾，${factionName(target)}拒绝（或未应答）同盟的请求。`, id, 'grief');
+        } else {
+          await playVignette({ scene: 'ally', caption: `与${factionName(target)}缔结同盟……`, audio, part: 'after' });
+          await message('同盟', `可喜可贺，与${factionName(target)}的同盟已经成立。`, id, 'joy');
+        }
+        return;
+      }
+      const id = await executor(c, '派谁出使？（智力、人德越高越容易成功）'); if (id == null) return;
+      if (!(await sure('同盟', `派${name(id)}出使${factionName(target)}。`))) return;
+      const out = await rpc('aiAllianceOffer', { actor: id, target }); if (!out.ok) return;
+      const res = out.res;
+      await spendOnline({ ...res, part: 'attempt' }, cid, undefined, res.quote != null ? null : { title: '同盟', text: `很遗憾，${factionName(target)}拒绝了同盟的请求。`, who: id, mood: 'grief' });
+      if (res.quote != null) {
+        const pay = await confirmBox('同盟', `${factionName(target)}要求${res.kind === 'gold' ? '金' : '米'} ${res.quote}作为盟约之礼。是否支付？`);
+        const pOut = await rpc('aiAlliancePay', { pay: !!pay });
+        if (pay && pOut.res) {
+          if (pOut.res.ok) await playVignette({ scene: 'ally', caption: `与${factionName(target)}缔结同盟……`, audio, part: 'after' });
+          await spendOnline(pOut.res, cid, undefined, pOut.res.ok ? { title: '同盟', text: `可喜可贺，与${factionName(target)}的同盟已经成立。`, who: id, mood: 'joy' } : null);
+        }
+      }
+      return;
+    }
+    case '诱纳': case '离间': {
+      const tid = await pickEnemyOfficer(act, cid); if (tid == null) return;
+      const id = await executor(c, '派谁执行？'); if (id == null) return;
+      const targetCity = G.officerCity(g, tid);
+      const maskLoyalty = strictFog() && targetCity != null && !cityKnown(targetCity.id);
+      const deed = `派${name(id)}对${name(tid)}${act === '诱纳' ? '进行劝诱' : '散布流言'}`;
+      const n = await confirmCount(act, g.books, (k) => (k === 1 ? `${deed}。（消耗一张命令书）`
+        : act === '诱纳' ? `${deed}，直到成功为止，最多 ${k} 次（每次一张命令书）。` : `${deed}，连续 ${k} 次（每次一张命令书）${maskLoyalty ? '' : '；忠诚降到0即停'}。`)); if (!n) return;
+      const out = await rpc(act === '诱纳' ? 'lure' : 'sow', { actor: id, targetId: tid, n });
+      if (!out.ok) return;
+      const res = out.res;
+      await spendOnline(res, cid, undefined, !res.ok || res.joined != null ? null
+        : res.failed ? { title: act, text: n > 1 ? `抱歉，${res.msg}。` : '抱歉，策略失败了。', who: id, mood: 'grief' }
+        : { title: act, text: `呵呵呵，${name(tid)}与君主的关系肯定变坏了吧。（${res.msg}）`, who: id, mood: 'joy' });
+      if (res.joined != null) await message('诱纳成功', res.msg, res.joined, 'joy');
+      return;
+    }
+    case '铁铺': {
+      if (!f.weapons) return toast('<em>此城没有铁铺</em>');
+      const gear = (eq, k, t) => h('span', { class: 'gearcell' }, eq ? [equipIcon(eq.id) ? h('img', { class: 'eqi', src: equipIcon(eq.id), alt: '' }) : null, `${eq.name} ${t}+${eq[k]}`] : '—');
+      const cols = [['武器', (o) => D.equipment[o.weapon]?.atk ?? 0, (o) => gear(D.equipment[o.weapon], 'atk', '攻')],
+        ['防具', (o) => D.equipment[24 + o.armor]?.dfn ?? 0, (o) => gear(D.equipment[24 + o.armor], 'dfn', '防')]];
+      const ids = await pickOfficers(g, '为谁购买装备？', c.officers, { cols }); if (!ids?.length) return;
+      const id = ids[0], item = await equipShop(id, D.cities[cid].shop, { gold: c.gold, purse: '城金', block: (e) => G.equipBlock(g, id, e) });
+      if (item == null) return;
+      if (!(await sure('铁铺', `为${name(id)}购买${D.equipment[item].name}，需要金 ${D.equipment[item].price}。`))) return;
+      const out = await rpc('buyEquip', { id, item });
+      if (out.ok) await spendOnline(out.res, cid);
+      return;
+    }
+  }
+}
+
+async function cutInOnline(field, tacMsg) {
+  if (!online || !war) return;
+  const a = field.units.find((u) => u.id === tacMsg.attId) ?? { id: tacMsg.attId, side: 'att', x: 0, y: 0 };
+  const d = field.units.find((u) => u.id === tacMsg.defId) ?? { id: tacMsg.defId, side: 'def', x: 1, y: 0 };
+  const mySide = tacMsg.mySide; // 'a' | 'd' | null
+  const battle = new Tactical(field.g, a.id, d.id, tacMsg.terrain, () => 0, { human: mySide ?? 'a' });
+  if (tacMsg.proj) applyTacticalProjection(battle, tacMsg.proj);
+  const look = (s) => (mySide ? (s === mySide ? 'attacker' : 'defender') : (s === 'a' ? 'attacker' : 'defender'));
+  const looks = { a: look('a'), d: look('d') };
+  const troopLooks = { a: G.officerTroops(a.id, field.faction('att')), d: G.officerTroops(d.id, field.faction('def')) };
+  const cine = $('#cine');
+  cine.innerHTML = `<div class="bar top"></div><div class="bar bot"></div><div class="vsmark">白兵</div><div class="speed"></div><div class="flash"></div>`;
+  cine.className = ''; cine.hidden = false; document.body.classList.add('cine');
+  const restoreView = await war.focusPair(a, d);
+  let restored = false, music = false; const restore = () => { if (!restored) { restored = true; restoreView(); } };
+  try {
+    cine.classList.add('enter'); cineFlash(); audio.playBgm('bgm-skirmish'); music = true;
+    await sleep(400);
+    await Promise.all([loadOfficerSprites([a.id, d.id]), loadTroopLooks(looks, troopLooks)]);
+    const where = { month: g.month, city: field.war.city }; tview.setPlace(where);
+    await tview.ready();
+    const [cx, cy] = field.castle(), near = (u) => Math.max(Math.abs(u.x - cx), Math.abs(u.y - cy)) <= 2;
+    dview.setPlace({ ...where, siege: near(a) || near(d) ? { color: G.factionColor(field.faction('def')) ?? '#5a5a66', look: look('d') } : null });
+    const back = mode; setMode(tview);
+    const shown = async () => { await prewarm(tview); cine.hidden = true; };
+    await runTactical({
+      battle,
+      hs: mySide ?? 'a',
+      looks,
+      troopLooks,
+      view: tview,
+      duel: duelStage(),
+      audio, face, name, D, banner, message,
+      profiles: (list) => battleProfiles(list, { [a.id]: field.faction('att'), [d.id]: field.faction('def') }),
+      warm: shown,
+      pad,
+      online: { client: online.client, mySide, initialMsg: tacMsg },
+    });
+    cine.hidden = false; cine.className = 'enter'; cineFlash();
+    restore(); setMode(back); await sleep(240); cine.hidden = true; document.body.classList.remove('cine'); audio.playBgm('bgm-battle'); music = false;
+  } finally { restore(); if (music) audio.playBgm('bgm-battle'); }
+}
+
+async function runOnlineFieldWar(openMsg) {
+  if (!online || online.inWarRun) return;
+  online.inWarRun = true;
+  const client = online.client;
+  const { proj, mySide, deploying, deployReady } = openMsg;
+  const w = proj.war;
+  for (const [id, o] of Object.entries(proj.officers || {})) {
+    if (g.officers[id]) Object.assign(g.officers[id], o);
+  }
+  const field = Field.restore(g, w, proj.snap);
+  field.resumed = !deploying;
+  let resolveDeployDone, resolveWarEnd;
+  const deployDonePromise = deploying ? new Promise((r) => { resolveDeployDone = r; }) : Promise.resolve();
+  const warEndPromise = new Promise((r) => { resolveWarEnd = r; });
+
+  const netCtx = {
+    client,
+    mySide,
+    deploying,
+    deployReady,
+    deployDonePromise,
+    _resolveDeployDone: () => { netCtx.deploying = false; resolveDeployDone?.(); },
+  };
+
+  let eventChain = Promise.resolve();
+  let leftSpectate = false;
+  online.leaveSpectate = () => {
+    if (mySide != null) return;
+    leftSpectate = true;
+    client.spectateWar(false);
+    resolveDeployDone?.();
+    resolveWarEnd(null);
+  };
+
+  const unsubs = [
+    client.on('WAR_EVENT', (ev) => {
+      eventChain = eventChain.then(() => war?.playOnlineEvent?.(ev)).catch((err) => console.error('online war event:', err));
+    }),
+    client.on('TACTICAL_OPEN', (tm) => {
+      eventChain = eventChain.then(() => cutInOnline(field, tm)).catch((err) => console.error('online tactical:', err));
+    }),
+    client.on('WAR_END', (endMsg) => {
+      eventChain = eventChain.then(() => resolveWarEnd(endMsg));
+    }),
+  ];
+
+  try {
+    await fade(true);
+    clear(); document.body.dataset.screen = 'war';
+    warFlat = nextWarFlat();
+    await Promise.all([loadOfficerSprites([...w.att.ids, ...w.def.ids]), warFlat ? null : loadWarGround(w.city, g.month)]);
+    const ui = warUi(field);
+    war = createWarView({
+      T, audio, ui, sprites, flat: warFlat,
+      online: netCtx,
+      onSkirmish: () => {},
+    }, field);
+    warNav?.dispose(); warNav = war.flat ? null : createWarNav(war, document.body);
+    warRoster?.dispose(); warRoster = createWarRoster(war, document.body, { blocking: () => blocking() || dialogOpen() });
+    await prewarm(war);
+    terrainPinned = false; terrainView();
+    threatPinned = !war.flat && readFlag(PREF.threat); threatHeld = false; threatView();
+    setMode(war); audio.playBgm('bgm-battle');
+    await fade(false);
+    await banner(`${cityName(w.city)}之战`, colorOf(w.attacker));
+
+    const endMsg = await warEndPromise;
+    if (endMsg && !leftSpectate) {
+      if (endMsg.g) { g = endMsg.g; setViewer(client.myFaction ?? G.aliveHumans(g)[0] ?? g.player); }
+      const { over, res, before, start } = endMsg;
+      const winSide = over.loser === 'att' ? 'def' : 'att';
+      const win = mySide ? winSide === mySide : true;
+      if (win) audio.sfx('sfx-victory');
+      audio.playBgm('bgm-result');
+      const firstSide = mySide ?? winSide, secondSide = firstSide === 'att' ? 'def' : 'att';
+      const ledger = (side) => h('div', { class: `ledger ${side === firstSide ? 'me' : 'foe'}` },
+        h('h4', {}, h('i', { class: 'dot', style: { background: colorOf(side === 'att' ? w.attacker : w.defender) } }), `${factionName(side === 'att' ? w.attacker : w.defender)}军`, h('small', {}, side === winSide ? '胜方' : '败方')),
+        ...before[side].map((id) => {
+          const [t, cls, dead] = warFate(g, w, res, id), now = dead ? 0 : (g.officers[id].soldiers ?? 0), s0 = start[id] ?? now, lost = s0 - now;
+          return h('div', { class: 'lrow' }, avatar(id, side === over.loser ? 'grief' : 'joy'), h('span', { class: 'nm' }, `${id === before[side][0] ? '★' : ''}${name(id)}`),
+            h('span', { class: 'tr' }, `${s0} → ${now}`, lost > 0 ? h('em', {}, ` −${lost}`) : null), h('span', { class: `fate ${cls}` }, t));
+        }));
+      await modal('', (close) => [
+        h('div', { class: `result ${win ? 'win' : 'lose'}` },
+          h('h2', {}, `${factionName(winSide === 'att' ? w.attacker : w.defender)}军胜利`),
+          h('p', {}, `${cityName(w.city)}之战　第${field.day}日　${WHY[over.why]}`),
+          h('p', { class: 'result-owner' }, `${cityName(w.city)}归${factionName(g.cities[w.city].faction)}`)),
+        h('div', { class: 'ledgers' }, ledger(firstSide), ledger(secondSide)),
+        h('div', { class: 'foot' }, h('button', { class: 'btn primary', onclick: () => close(true) }, '返回大地图')),
+      ], { wide: true, label: win ? '胜利' : '败北', auto: 12000 });
+    }
+
+    await fade(true);
+    warNav?.dispose(); warNav = null; warRoster?.dispose(); warRoster = null; war?.dispose?.(); war = null;
+    document.body.dataset.screen = 'strategy'; setMode(strategy);
+    strategy.refresh(g); sel = w.city; strategy.select(w.city); strategy.focusCity(w.city);
+    audio.playBgm('bgm-strategy'); hud();
+    await fade(false);
+  } finally {
+    for (const u of unsubs) u();
+    online.inWarRun = false;
+    online.leaveSpectate = null;
+  }
+}
+
+async function leaveOnline() {
+  if (!online) return;
+  const cur = online;
+  online = null;
+  endPlayer = null;
+  for (const u of cur.unsubs ?? []) u();
+  cur.statusBar?.dispose?.();
+  await cur.cleanup?.();
+  if (war) { warNav?.dispose(); warNav = null; warRoster?.dispose(); warRoster = null; war?.dispose?.(); war = null; }
+  await fade(true);
+  title();
+  await fade(false);
+}
+
+async function enterOnlineLobby(autoJoin = null) {
+  if (!(await leaveSuspend())) return;
+  const session = await openOnlineLobby({
+    root, clear, sysButtons, figure, avatar, colorOf, files, audio, desk,
+    pickHostSave: async () => {
+      const list = G.saves().filter((s) => s && G.isMultiplayer(s));
+      if (!list.length) { toast('<em>暂无已保存的多人记录</em>', 3000); return null; }
+      const pick = await pickSlot('load', G.saves(), list[0]?.slot);
+      return pick?.record ?? null;
+    },
+    autoJoin,
+  });
+  if (!session) return title();
+  await beginOnline(session);
+}
+
+async function beginOnline(session) {
+  online = { ...session, unsubs: [], statusBar: null, inWarRun: false };
+  const { client } = online;
+  g = client.g;
+  desk?.setUnsaved(!!online.host);
+  await fade(true);
+  resetMultiUiMemory();
+  const focusF = client.myFaction ?? G.aliveHumans(g)[0] ?? g.player;
+  setViewer(client.myFaction);
+  document.body.dataset.screen = 'strategy';
+  setMode(strategy); strategy.refresh(g);
+  sel = g.factions[focusF]?.city ?? 0;
+  strategy.roads(readFlag(PREF.roads));
+  strategy.territoryOf?.(null);
+  strategy.territory(readFlag(PREF.territory));
+  hud.log = [];
+  resetFormations();
+  strategy.resetView();
+  if (sel != null) { strategy.select(sel); strategy.focusCity(sel); }
+  online.statusBar = createOnlineStatusBar(online, { factionName, cityName, onLeave: leaveOnline });
+  if (client.myFaction != null && g.current === client.myFaction && !client.liveWar) {
+    endPlayer = () => {};
+  } else {
+    endPlayer = null;
+  }
+  hud(); audio.playBgm('bgm-strategy');
+  await fade(false);
+
+  let promptChain = Promise.resolve();
+  // The room went on while the screen faded in (the first turn may already have begun): catch up on the client's latest state
+  // once the listeners below are in place, as if its STATE_SYNC had just come.
+  const onSync = async (msg) => {
+      if (!msg?.g) return;
+      g = msg.g;
+      setViewer(client.myFaction);
+      const myF = client.myFaction;
+      const nowMine = myF != null && g.current === myF && !client.liveWar && !g.over;
+      endPlayer = nowMine ? () => {} : null;
+      if (msg.reason === 'game_over' || (g.over && g.over.type !== 'closed')) {
+        if (!war) {
+          const cur = online; online = null;
+          for (const u of cur?.unsubs ?? []) u();
+          cur?.statusBar?.dispose?.();
+          await cur?.cleanup?.();
+          await ending();
+        }
+        return;
+      }
+      if (document.body.dataset.screen === 'strategy' && !war) {
+        if (msg.reason === 'turn_start') {
+          tabOpen = false; cmdFocus = null;
+          if (nowMine) {
+            if (sel == null || !mineCity(sel)) sel = g.factions[myF]?.city ?? sel;
+            strategy.refresh(g); strategy.select(sel); hud();
+            await banner(`${g.year}年${g.month + 1}月·${MONTH_NAMES[g.month]}　轮到${name(g.factions[myF].ruler)}执政`, colorOf(myF));
+            await flushDigest(myF);
+          } else {
+            strategy.refresh(g); hud();
+          }
+        } else if (!busy) {
+          strategy.refresh(g); hud();
+        }
+      }
+  };
+  online.unsubs.push(
+    client.on('STATE_SYNC', onSync),
+    client.on('GAME_EVENT', (msg) => {
+      g = msg.g; setViewer(client.myFaction);
+      if (document.body.dataset.screen === 'strategy' && !war && !busy) {
+        promptChain = promptChain.then(() => showEvent(msg.event)).then(() => { if (document.body.dataset.screen === 'strategy') { strategy.refresh(g); hud(); } }).catch(() => {});
+      }
+    }),
+    client.on('AI_TURN', (msg) => {
+      g = msg.g; setViewer(client.myFaction);
+      if (document.body.dataset.screen === 'strategy' && !war && !busy) { strategy.refresh(g); hud(); }
+    }),
+    client.on('CHAT', (msg) => {
+      addLog(`[联机] <b>${msg.from}</b>：${msg.text}`);
+      toast(`<b>${msg.from}</b>：${msg.text}`, 3200);
+    }),
+    client.on('WAR_OPEN', (msg) => {
+      runOnlineFieldWar(msg).catch((err) => console.error('runOnlineFieldWar:', err));
+    }),
+    client.on('ASK_PROMPT', (msg) => {
+      const pr = msg.prompt;
+      if (!pr || pr.kind === 'taunt' || pr.kind === 'duel_cmd') return; // handled inside runTactical
+      promptChain = promptChain.then(async () => {
+        if (pr.kind === 'human_ally') {
+          const gift = [pr.gold ? `金 ${pr.gold}` : null, pr.rice ? `米 ${pr.rice}` : null].filter(Boolean).join('、') || '不附礼金';
+          const yes = await confirmBox('同盟来使（15秒）', `${factionName(pr.from)}遣${name(pr.actor)}来访（${gift}），请求缔结 12 个月同盟。是否接受？`);
+          client.answerPrompt(pr.promptId, !!yes);
+        } else if (pr.kind === 'ai_ally') {
+          const yes = await confirmBox('同盟使者（15秒）', `${factionName(pr.from)}遣使来访，愿以${pr.resKind === 'gold' ? '金' : '米'} ${pr.amount}为礼结盟（10个月）。是否接受？`);
+          client.answerPrompt(pr.promptId, !!yes);
+        } else if (pr.kind === 'heir') {
+          const picked = await pickOfficers(g, '选择继承者', pr.cands, { forced: true });
+          client.answerPrompt(pr.promptId, picked?.[0] ?? pr.cands[0]);
+        } else if (pr.kind === 'war_settle') {
+          const pick = await settleMenu(pr.w, pr.res, pr.side, new Set(pr.excludeCities || []));
+          client.answerPrompt(pr.promptId, pick);
+        }
+      }).catch(() => {});
+    }),
+    client.on('DISCONNECTED', () => {
+      if (online?.client === client) {
+        toast('<em>与联机房间的连接已断开（可用同一房间码重新加入续战）</em>', 5000);
+        leaveOnline();
+      }
+    }),
+  );
+  if (client.g) await onSync({ g: client.g, reason: 'turn_start' });
+  if (client.liveWar && !war) client.spectateWar(true); // a war under way when we (re)joined: watch it
+}
+
+window.__game = { qualityIdle, get g() { return g; }, get viewer() { return viewerOf(); }, get online() { return online; }, setViewer, handoffCurtain, enterOnlineLobby, leaveOnline, get mode() { return document.body.dataset.screen; }, io, G, audio, strategy, tview, get war() { return war; }, get warNav() { return warNav; }, get warRoster() { return warRoster; }, pad: { get state() { return { zone: (z => z instanceof Element ? z.className || z.tagName : z)(padZone()), cur: { ...cur, hit: undefined }, input: document.body.dataset.input, family: pad.family, confirm: pad.confirm }; } }, debug: { renderer, quality, hud: () => hud(), addLog: (x) => addLog(x), cycleDock: (d) => commandDock.cycle?.(d), holdCommand: (on) => { busy = !!on; }, setupWar, fieldWar, cutIn, quickTactical, settleMenu, duelView: dview, post, show: (k) => setMode({ strategy, tview, dview }[k]) } };
 // A fresh start shows the boot splash first (not a record loading, nor back from 记录编辑); the title, and its music, start
 // when it is over. Pages driven by Playwright (navigator.webdriver: the tests and capture tools, which go straight to their
 // scene through the debug hooks) start at the title unless they ask for the splash with window.__splash = true.
 {
   const pending = await pendingLoad();
+  const qs = new URLSearchParams(location.search);
+  const autoRoom = qs.get('room');
   if (pending) begin(pending.state, true, null, pending);
-  else {
+  else if (autoRoom) {
+    enterOnlineLobby({
+      mode: qs.get('host') === '1' ? 'host' : 'join',
+      roomCode: autoRoom,
+      wsUrl: qs.get('ws') || '',
+      name: qs.get('name') || '',
+      autoStart: qs.get('auto') === '1',
+    });
+  } else {
     if (!titleSeen && (window.__splash ?? !navigator.webdriver)) { document.body.dataset.screen = 'boot'; await bootSplash({ audio }).done; }
     title();
   }

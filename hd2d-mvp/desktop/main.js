@@ -6,6 +6,7 @@
 const { app, BrowserWindow, Menu, crashReporter, dialog, ipcMain, net, protocol, screen, session, shell } = require('electron');
 const { zoomFor, screenZoom, SIZES: UI_SIZES } = require('./uiscale.js');
 const Updater = require('./updater.js');
+const { startRelayServer, listLanIps } = require('./ws_relay.js');
 const { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } = require('node:fs');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
@@ -26,6 +27,8 @@ async function useLang(lang) {
 }
 const ORIGIN = 'app://game';
 const smokeDir = (process.argv.find((a) => a.startsWith('--smoke=')) || '').slice(8) || null;
+const profileArg = ((process.argv.find((a) => a.startsWith('--profile=')) || '').slice(10) || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+if (profileArg) app.setPath('userData', path.join(app.getPath('appData'), `${app.getName()}-${profileArg}`));
 const devTools = !app.isPackaged || process.argv.includes('--devtools');
 const BOOT_LIMIT = 90; // seconds to the title before the player is told; a slow disk with software GL takes long, not this long
 
@@ -483,6 +486,58 @@ function createWindow() {
     watch.reload(); return true;
   });
   ipcMain.on('updater:open-download-page', (e) => { if (mine(e)) shell.openExternal(DOWNLOAD_PAGE); });
+  // Online Multiplayer LAN WebSocket bridge & embedded LAN Relay ([P0-6]: app://game has secure:true, which blocks ws:// LAN IPs in renderer).
+  let lanRelay = null;
+  const roomSockets = new Map();
+  let nextSockId = 1;
+  ipcMain.handle('mp:lan-ips', (e) => (e.sender === wc ? listLanIps() : []));
+  ipcMain.handle('mp:lan-start', async (e, port = 8678) => {
+    if (e.sender !== wc) return { error: 'denied' };
+    if (lanRelay) return { port: lanRelay.port, urls: lanRelay.urls };
+    try {
+      lanRelay = await startRelayServer({ port: Number.isInteger(port) && port >= 0 && port <= 65535 ? port : 8678 });
+      return { port: lanRelay.port, urls: lanRelay.urls };
+    } catch {
+      try { lanRelay = await startRelayServer({ port: 0 }); return { port: lanRelay.port, urls: lanRelay.urls }; }
+      catch (err) { return { error: String(err?.message || err) }; }
+    }
+  });
+  ipcMain.handle('mp:lan-stop', async (e) => {
+    if (e.sender !== wc || !lanRelay) return;
+    const r = lanRelay; lanRelay = null; await r.close();
+  });
+  ipcMain.on('mp:ws-open', (e, id, url) => {
+    if (e.sender !== wc || typeof url !== 'string' || !/^wss?:\/\//i.test(url)) return;
+    try {
+      const ws = new WebSocket(url);
+      roomSockets.set(id, ws);
+      ws.addEventListener('open', () => { if (!wc.isDestroyed()) wc.send('mp:ws-event', id, 'open'); });
+      ws.addEventListener('message', (ev) => {
+        if (wc.isDestroyed()) return;
+        if (typeof ev.data === 'string') wc.send('mp:ws-event', id, 'message', ev.data);
+        else if (ev.data instanceof ArrayBuffer) wc.send('mp:ws-event', id, 'message', Buffer.from(ev.data).toString('utf8'));
+      });
+      ws.addEventListener('error', () => { if (!wc.isDestroyed()) wc.send('mp:ws-event', id, 'error'); });
+      ws.addEventListener('close', () => { roomSockets.delete(id); if (!wc.isDestroyed()) wc.send('mp:ws-event', id, 'close'); });
+    } catch {
+      if (!wc.isDestroyed()) wc.send('mp:ws-event', id, 'error');
+    }
+  });
+  ipcMain.on('mp:ws-send', (e, id, data) => {
+    if (e.sender !== wc) return;
+    const ws = roomSockets.get(id);
+    if (ws && ws.readyState === 1) ws.send(data);
+  });
+  ipcMain.on('mp:ws-close', (e, id) => {
+    if (e.sender !== wc) return;
+    const ws = roomSockets.get(id); roomSockets.delete(id);
+    try { ws?.close(); } catch {}
+  });
+  win.on('closed', () => {
+    for (const ws of roomSockets.values()) { try { ws.close(); } catch {} }
+    roomSockets.clear();
+    if (lanRelay) { const r = lanRelay; lanRelay = null; r.close().catch(() => {}); }
+  });
   // 启动时自动检查更新 (off unless the player turned it on): once a run, a while after the title, silent when it fails.
   const watch = watchPage(win, { onUp: () => {
     if (autoChecked || !updater?.settings().autoCheck) return;

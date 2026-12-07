@@ -33,6 +33,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "ws_relay.js",
       "uiscale.js",
       "updater.js",
       "update-keys.json",
