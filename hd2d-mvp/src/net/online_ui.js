@@ -129,7 +129,9 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
         if (wsUrl.trim()) {
           peer = await connectWsRelayRoom(wsUrl.trim(), code);
         } else {
-          peer = await connectP2PRoom(code);
+          peer = await connectP2PRoom(code, { timeoutMs: 20000 }).catch((e) => {
+            throw new Error(`${e.message}。若两台电脑在同一局域网，可把房主房间顶部显示的 ws://192.168.x.x:8678 填入「直连地址」后再加入。`);
+          });
         }
         activeClient = new RoomClient(peer, {
           name: playerName.trim() || '玩家',
@@ -230,6 +232,7 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
       const D = G.data();
 
       const unsubs = [
+        (() => { const t = setInterval(() => { const el = document.querySelector('.mp-sig'); const st = activeHubs.find((x) => x.mode === 'p2p')?.signalStatus?.(); if (el && st) el.textContent = st.up ? `公网信令：已连接 ${st.up}/${st.total}` : '公网信令：连接中…（房间码暂不可用，可先用局域网地址）'; }, 2000); return () => clearInterval(t); })(),
         activeClient.on('LOBBY_STATE', () => drawRoom()),
         activeClient.on('CHAT', (m) => {
           chatLines.push(m);
@@ -277,11 +280,14 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
           navigator.clipboard?.writeText(lob.roomCode).then(() => toast(`<strong>已复制房间码：${lob.roomCode}</strong>`, 2000), () => {});
         };
 
+        const p2pHub = activeHubs.find((x) => x.mode === 'p2p');
+        const sigText = () => { const st = p2pHub?.signalStatus?.(); return !st ? '' : st.up ? `公网信令：已连接 ${st.up}/${st.total}` : '公网信令：连接中…（房间码暂不可用，可先用局域网地址）'; };
         const headerBar = h('div', { class: 'panel mp-room-head' },
           h('div', { class: 'mp-code-badge', ...pressable(copyCode), title: '点击复制房间码' },
             h('small', {}, '房间码'),
             h('strong', { class: 'mp-room-code' }, lob.roomCode),
             h('span', { class: 'btn mini' }, '复制')),
+          p2pHub ? h('span', { class: 'seat-pill mp-sig' }, sigText()) : null,
           lanUrls.length ? h('div', { class: 'mp-lan-urls' },
             h('small', {}, '局域网直连：'),
             ...lanUrls.slice(0, 2).map((u) => h('button', {
