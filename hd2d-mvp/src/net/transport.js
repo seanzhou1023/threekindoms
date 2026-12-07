@@ -82,8 +82,8 @@ function mqttPubPacket(topic, text) {
   return out;
 }
 
-function connectMqttBroker(url, topic, onJson) {
-  let ws = null, closed = false, pingT = 0, buf = new Uint8Array(0), ready = false;
+function connectMqttBroker(url, topic, onJson, onDown = null) {
+  let ws = null, closed = false, pingT = 0, buf = new Uint8Array(0), ready = false, wasReady = false, lastRx = Date.now();
   let resolveReady;
   const readyP = new Promise((r) => { resolveReady = r; });
   try {
@@ -95,11 +95,18 @@ function connectMqttBroker(url, topic, onJson) {
   const timer = setTimeout(() => { if (!ready) resolveReady(false); }, 4500);
   ws.onopen = () => {
     ws.send(mqttConnectPacket(`tk-${randomHex(6)}`));
-    pingT = setInterval(() => { if (!closed && ready) ws.send(new Uint8Array([0xc0, 0x00])); }, 25000);
+    pingT = setInterval(() => {
+      if (closed || !ready) return;
+      // A socket that went quiet without closing (sleep, a NAT that forgot it): no PINGRESP for over a minute, so drop it
+      // and let keepMqttBroker connect afresh.
+      if (Date.now() - lastRx > 70000) { try { ws.close(); } catch {} return; }
+      ws.send(new Uint8Array([0xc0, 0x00]));
+    }, 25000);
   };
   ws.onmessage = (raw) => {
     const chunk = raw instanceof Uint8Array ? raw : raw instanceof ArrayBuffer ? new Uint8Array(raw) : null;
     if (!chunk) return;
+    lastRx = Date.now();
     const next = new Uint8Array(buf.length + chunk.length);
     next.set(buf, 0); next.set(chunk, buf.length); buf = next;
     while (buf.length >= 2) {
@@ -118,7 +125,7 @@ function connectMqttBroker(url, topic, onJson) {
       if (type === 2) { // CONNACK
         ws.send(mqttSubPacket(1, topic));
       } else if (type === 9) { // SUBACK
-        ready = true; clearTimeout(timer); resolveReady(true);
+        ready = true; wasReady = true; clearTimeout(timer); resolveReady(true);
       } else if (type === 3) { // PUBLISH QoS 0
         const tLen = (body[0] << 8) | body[1];
         const text = new TextDecoder().decode(body.slice(2 + tLen));
@@ -127,7 +134,7 @@ function connectMqttBroker(url, topic, onJson) {
     }
   };
   ws.onerror = () => { clearTimeout(timer); resolveReady(false); };
-  ws.onclose = () => { ready = false; clearInterval(pingT); clearTimeout(timer); resolveReady(false); };
+  ws.onclose = () => { ready = false; clearInterval(pingT); clearTimeout(timer); resolveReady(false); if (wasReady && !closed) { closed = true; onDown?.(); } };
   return {
     ready: readyP,
     get connected() { return ready; },
@@ -136,6 +143,39 @@ function connectMqttBroker(url, topic, onJson) {
       try { ws.send(mqttPubPacket(topic, JSON.stringify(obj))); return true; } catch { return false; }
     },
     close() { closed = true; ready = false; clearInterval(pingT); clearTimeout(timer); ws?.close(); },
+  };
+}
+
+// A broker link that keeps itself up for the life of the room: a public broker drops idle or long-lived sockets now and
+// then (a room created on one PC was no longer reachable a few minutes later, 2026-12-06), so it reconnects with a growing
+// pause (1 s … 15 s) and resends what was published while it was down (a short outbox: signalling repeats itself, but
+// relayed game data must not be lost).
+function keepMqttBroker(url, topic, onJson) {
+  let link = null, closed = false, wait = 1000, retryT = 0, firstReady = null;
+  const outbox = [];
+  const open = () => {
+    if (closed) return;
+    const l = connectMqttBroker(url, topic, onJson, () => { if (link === l && !closed) { retryT = setTimeout(open, wait); wait = Math.min(15000, wait * 2); } });
+    link = l;
+    l.ready.then((ok) => {
+      if (link !== l) return;
+      firstReady?.(ok); firstReady = null;
+      if (ok) { wait = 1000; while (outbox.length && l.publish(outbox[0])) outbox.shift(); }
+      else if (!closed) { l.close(); clearTimeout(retryT); retryT = setTimeout(open, wait); wait = Math.min(15000, wait * 2); }
+    });
+  };
+  const ready = new Promise((r) => { firstReady = r; });
+  open();
+  return {
+    ready,
+    get connected() { return !!link?.connected; },
+    publish(obj) {
+      if (closed) return false;
+      if (link?.publish(obj)) return true;
+      outbox.push(obj); if (outbox.length > 200) outbox.shift();
+      return false;
+    },
+    close() { closed = true; clearTimeout(retryT); link?.close(); },
   };
 }
 
@@ -154,10 +194,11 @@ function createSignalBus(roomCode, { brokers = PUBLIC_MQTT_BROKERS } = {}) {
   };
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(topic) : null;
   if (bc) bc.onmessage = (e) => deliver(e.data);
-  const clients = (brokers || []).map((u) => connectMqttBroker(u, topic, deliver));
+  const clients = (brokers || []).map((u) => keepMqttBroker(u, topic, deliver));
   return {
     ready: Promise.all(clients.map((c) => c.ready)).then((rs) => rs.some(Boolean) || !!bc),
     hasRemoteBroker: () => clients.some((c) => c.connected),
+    brokerStatus: () => ({ up: clients.filter((c) => c.connected).length, total: clients.length }),
     send(payload) {
       const msg = { ...payload, mid: `${randomHex(6)}-${Date.now().toString(36)}` };
       seen.add(msg.mid);
@@ -252,6 +293,7 @@ export async function createP2PHub({ roomCode = generateRoomCode(), brokers = PU
     roomCode: code,
     mode: 'p2p',
     hasPublicSignal: bus.hasRemoteBroker,
+    signalStatus: bus.brokerStatus,
     onPeer(fn) { peerListeners.add(fn); return () => peerListeners.delete(fn); },
     close() {
       closed = true;
