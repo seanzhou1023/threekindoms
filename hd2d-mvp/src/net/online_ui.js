@@ -54,7 +54,10 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
 
   return new Promise((resolve) => {
     let tab = autoJoin?.mode === 'host' ? 'host' : autoJoin ? 'join' : 'host'; // 'host' | 'join'
-    let netKind = autoJoin?.wsUrl ? 'ws' : 'both'; // 'both' (P2P + optional LAN) | 'ws' (WS relay only)
+    // 'both': 公网房间码 (the host also opens its LAN relay on the desktop, as a bonus); 'ws': 局域网直连, by address alone.
+    let netKind = autoJoin?.wsUrl ? 'ws' : 'both';
+    let joinedVia = null; // the mode this window entered its room by (the room's header follows it)
+    let joinedUrl = '';
     let playerName = autoJoin?.name || loadPlayerName() || `诸侯${Math.floor(100 + Math.random() * 900)}`;
     let joinCode = normalizeRoomCode(autoJoin?.roomCode || '');
     let wsUrl = autoJoin?.wsUrl || '';
@@ -67,6 +70,8 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
 
     async function doCreateRoom() {
       if (connecting) return;
+      // 局域网 in a browser has no relay of its own: it needs the address of one (serve_mp.mjs, a tunnel).
+      if (netKind === 'ws' && !desk?.startLanRelay && !/^wss?:\/\/\S+/i.test(wsUrl.trim())) { errorMsg = '请填写中继地址（如 ws://192.168.1.10:8678）'; renderEntry(); return; }
       connecting = true; errorMsg = ''; renderEntry();
       savePlayerName(playerName.trim() || '房主');
       try {
@@ -75,27 +80,27 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
         const memHub = createMemoryHub(roomCode);
         const hubs = [memHub];
         lanUrls = [];
+        const relayUrl = netKind === 'ws' ? wsUrl.trim() : '';
 
-        // If Electron desktop has built-in LAN relay, start it automatically!
-        if (desk?.startLanRelay && !wsUrl) {
+        // The desktop build opens its own LAN relay (in either mode) unless an outside relay was named.
+        if (desk?.startLanRelay && !relayUrl) {
           const r = await desk.startLanRelay(8678).catch(() => null);
           if (r?.port) {
             lanUrls = r.urls?.length ? r.urls : [`ws://127.0.0.1:${r.port}`];
             const lh = await createWsRelayHub(`ws://127.0.0.1:${r.port}`, { roomCode }).catch(() => null);
             if (lh) hubs.push(lh);
           }
+          if (netKind === 'ws' && hubs.length < 2) throw new Error('未能开启局域网中继（端口可能被占用）');
         }
-        // If user entered an explicit ws:// / wss:// relay URL (e.g. serve_mp.mjs or cloudflared tunnel)
-        if (wsUrl.trim()) {
-          const wh = await createWsRelayHub(wsUrl.trim(), { roomCode });
-          hubs.push(wh);
-          lanUrls = [wsUrl.trim()];
+        if (relayUrl) {
+          hubs.push(await createWsRelayHub(relayUrl, { roomCode }));
+          lanUrls = [relayUrl];
         }
-        // Public-internet zero-server P2P hub (unless user chose WS-only mode)
         if (netKind === 'both') {
           const p2p = await createP2PHub({ roomCode }).catch(() => null);
           if (p2p) hubs.push(p2p);
         }
+        joinedVia = netKind;
 
         activeHubs = hubs;
         activeHost = await new RoomHost({ roomCode, packHash, hubs }).init();
@@ -118,28 +123,32 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
     }
 
     async function doJoinRoom() {
-      const code = normalizeRoomCode(joinCode);
-      if (code.length < 4) { errorMsg = '请输入 4–8 位房间码'; renderEntry(); return; }
+      const code = normalizeRoomCode(joinCode), url = wsUrl.trim();
+      if (netKind === 'ws' && !/^wss?:\/\/\S+/i.test(url)) { errorMsg = '请填写房主房间里显示的地址（如 ws://192.168.1.81:8678）'; renderEntry(); return; }
+      if (netKind === 'both' && code.length < 4) { errorMsg = '请输入房主的 6 位房间码'; renderEntry(); return; }
       if (connecting) return;
       connecting = true; errorMsg = ''; renderEntry();
       savePlayerName(playerName.trim() || '玩家');
       try {
         const packHash = await computePackHash();
         let peer;
-        if (wsUrl.trim()) {
-          peer = await connectWsRelayRoom(wsUrl.trim(), code);
+        if (netKind === 'ws') {
+          // By address alone: the relay puts us in its one room (a reconnect link may still name the room).
+          peer = await connectWsRelayRoom(url, autoJoin?.roomCode ? code : '');
         } else {
           peer = await connectP2PRoom(code, { timeoutMs: 20000 }).catch((e) => {
-            throw new Error(`${e.message}。若两台电脑在同一局域网，可把房主房间顶部显示的 ws://192.168.x.x:8678 填入「直连地址」后再加入。`);
+            throw new Error(`${e.message}。若房主选的是「局域网直连」，请改选「局域网直连」并填房主房间里显示的地址。`);
           });
         }
+        const roomCode = peer.roomCode || code;
+        joinedVia = netKind; joinedUrl = url;
         activeClient = new RoomClient(peer, {
           name: playerName.trim() || '玩家',
-          seatToken: loadSeatToken(code),
+          seatToken: loadSeatToken(roomCode),
           packHash,
         });
         const welcome = await activeClient.handshake();
-        saveSeatToken(code, welcome.seatToken);
+        saveSeatToken(roomCode, welcome.seatToken);
         connecting = false;
         // If room is already in campaign (reconnect or late spectator!), resolve immediately!
         if (activeClient.g) {
@@ -178,42 +187,45 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
         class: 'mp-input mp-ws-input',
         type: 'text',
         value: wsUrl,
-        placeholder: tab === 'host'
-          ? (desk ? '可选：留空即自动开启公网P2P + 局域网直连；或填 wss://*.trycloudflare.com' : '可选：留空用公网P2P；局域网可填 ws://127.0.0.1:8678')
-          : '可选：留空走公网房间码直连；局域网填房主 ws://192.168.x.x:8678',
+        placeholder: tab === 'host' ? '如 ws://192.168.1.10:8678（运行 serve_mp.mjs 的电脑）' : '房主房间里显示的地址，如 ws://192.168.1.81:8678',
         oninput: (e) => { wsUrl = e.target.value; },
+        onkeydown: (e) => { if (e.key === 'Enter' && tab === 'join') doJoinRoom(); },
       });
-      const codeInput = tab === 'join' ? h('input', {
+      const codeInput = h('input', {
         class: 'mp-input mp-code-input',
         type: 'text',
         maxLength: 8,
         value: joinCode,
-        placeholder: '输入 6 位房间码（如 H8K2P9）',
+        placeholder: '房主的 6 位房间码（如 H8K2P9）',
         oninput: (e) => { joinCode = normalizeRoomCode(e.target.value); e.target.value = joinCode; },
         onkeydown: (e) => { if (e.key === 'Enter') doJoinRoom(); },
-      }) : null;
+      });
+      const pill = (kind, label) => h('button', { class: `btn ${netKind === kind ? 'on' : ''}`, 'aria-pressed': String(netKind === kind), disabled: connecting,
+        onclick: () => { netKind = kind; errorMsg = ''; renderEntry(); } }, label);
+      const lan = netKind === 'ws';
+      // What each choice needs, and nothing more: 公网 joins by room code; 局域网 by the host's address (the desktop host opens
+      // its own relay, so it asks for nothing; a browser host names the relay it uses).
+      const fields = tab === 'join'
+        ? (lan ? [h('div', { class: 'mp-field' }, h('label', {}, '房主地址'), wsInput)] : [h('div', { class: 'mp-field' }, h('label', {}, '房间码'), codeInput)])
+        : (lan && !desk?.startLanRelay ? [h('div', { class: 'mp-field' }, h('label', {}, '中继地址'), wsInput)] : []);
+      const hint = tab === 'join'
+        ? (lan ? '房主选的是「局域网直连」：填入房主房间顶部显示的地址即可加入，不需要房间码。' : '房主选的是「公网房间码」：输入房主告诉你的 6 位房间码即可，双方在不同网络也能连。断线后用原电脑重进同一房间可续接席位。')
+        : (lan ? (desk?.startLanRelay ? '局域网直连：双方在同一网络（同一 Wi-Fi／路由器）。建房后房间顶部会显示本机地址，把它告诉对方即可。第一次建房时请在 Windows 防火墙询问中允许「专用网络」。' : '局域网直连：网页版需要一台电脑运行 node hd2d-mvp/server/serve_mp.mjs 作中继，并把它的地址填在上面。')
+          : '公网房间码：建房后把 6 位房间码告诉对方，对方在任意网络都能加入，不需要服务器。');
 
       wrap.replaceChildren(
         h('h2', {}, '联机对战 · 群雄逐鹿'),
         h('div', { class: 'setup-modes' },
           h('button', { class: `btn ${tab === 'host' ? 'on' : ''}`, disabled: connecting, onclick: () => { tab = 'host'; errorMsg = ''; renderEntry(); } }, '创建房间（房主）'),
-          h('button', { class: `btn ${tab === 'join' ? 'on' : ''}`, disabled: connecting, onclick: () => { tab = 'join'; errorMsg = ''; renderEntry(); } }, '加入房间（房间码／局域网）'),
+          h('button', { class: `btn ${tab === 'join' ? 'on' : ''}`, disabled: connecting, onclick: () => { tab = 'join'; errorMsg = ''; renderEntry(); } }, '加入房间'),
         ),
         h('div', { class: 'panel mp-card' },
           h('div', { class: 'mp-field' }, h('label', {}, '玩家名号'), nameInput),
-          tab === 'join' ? h('div', { class: 'mp-field' }, h('label', {}, '房间码'), codeInput) : null,
-          tab === 'host' ? h('div', { class: 'mp-field' },
-            h('label', {}, '网络模式'),
-            h('div', { class: 'mp-pills' },
-              h('button', { class: `btn ${netKind === 'both' ? 'on' : ''}`, 'aria-pressed': String(netKind === 'both'), disabled: connecting, onclick: () => { netKind = 'both'; renderEntry(); } }, '公网房间码 P2P（免服务器）'),
-              h('button', { class: `btn ${netKind === 'ws' ? 'on' : ''}`, 'aria-pressed': String(netKind === 'ws'), disabled: connecting, onclick: () => { netKind = 'ws'; renderEntry(); } }, '仅局域网／WebSocket中继'),
-            ),
-          ) : null,
-          tab === 'host' ? h('p', { class: 'hint' }, netKind === 'ws'
-            ? '仅局域网：房间不登记到公网。对方加入时要同时填房间码和房间顶部显示的 ws:// 地址，只输房间码会找不到房间。'
-            : '公网房间码：对方在任意网络只需输入房间码；同一局域网也可以另填 ws:// 地址直连。') : null,
-          h('div', { class: 'mp-field' }, h('label', {}, tab === 'host' ? '中继地址（可选）' : '直连地址（可选）'), wsInput),
-          tab === 'join' ? h('p', { class: 'hint' }, '异地联机只需输入房主的 6 位房间码；房主选了「仅局域网」时，要把房主房间顶部显示的 ws:// 地址一并填入「直连地址」。断线后用原电脑重进同一房间码即可续接席位。') : null,
+          h('div', { class: 'mp-field' },
+            h('label', {}, '连接方式'),
+            h('div', { class: 'mp-pills' }, pill('both', '公网房间码'), pill('ws', '局域网直连'))),
+          ...fields,
+          h('p', { class: 'hint' }, hint),
           errorMsg ? h('p', { class: 'mp-err' }, errorMsg) : null,
         ),
         h('div', { class: 'setup-foot' },
@@ -282,19 +294,26 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
         };
 
         const p2pHub = activeHubs.find((x) => x.mode === 'p2p');
-        const sigText = () => { const st = p2pHub?.signalStatus?.(); return !st ? '' : st.up ? `公网信令：已连接 ${st.up}/${st.total}` : '公网信令：连接中…（房间码暂不可用，可先用局域网地址）'; };
+        const sigText = () => { const st = p2pHub?.signalStatus?.(); return !st ? '' : st.up ? `公网信令：已连接 ${st.up}/${st.total}` : '公网信令：连接中…（房间码暂不可用）'; };
+        const copy = (text, what) => navigator.clipboard?.writeText(text).then(() => toast(`<strong>已复制${what}：${text}</strong>`, 2000), () => {});
+        const lanRoom = joinedVia === 'ws';
+        wrap.dataset.room = lob.roomCode; // the reconnect link and the tests read it; a 局域网 room does not show it
+        // 公网: the room code (and, on a desktop host, its LAN address as a second way in). 局域网: the address alone.
+        const where = lanRoom
+          ? (isHost
+            ? h('div', { class: 'mp-code-badge mp-lan-badge', ...pressable(() => copy(lanUrls[0] ?? '', '地址')), title: '点击复制地址' },
+              h('small', {}, '本房间地址（告诉对方）'), h('strong', { class: 'mp-lan-url' }, lanUrls[0] ?? '—'), h('span', { class: 'btn mini' }, '复制'))
+            : h('div', { class: 'mp-code-badge mp-lan-badge' }, h('small', {}, '已连接房主'), h('strong', { class: 'mp-lan-url' }, joinedUrl)))
+          : h('div', { class: 'mp-code-badge', ...pressable(() => copy(lob.roomCode, '房间码')), title: '点击复制房间码' },
+            h('small', {}, '房间码'), h('strong', { class: 'mp-room-code' }, lob.roomCode), h('span', { class: 'btn mini' }, '复制'));
         const headerBar = h('div', { class: 'panel mp-room-head' },
-          h('div', { class: 'mp-code-badge', ...pressable(copyCode), title: '点击复制房间码' },
-            h('small', {}, '房间码'),
-            h('strong', { class: 'mp-room-code' }, lob.roomCode),
-            h('span', { class: 'btn mini' }, '复制')),
-          p2pHub ? h('span', { class: 'seat-pill mp-sig' }, sigText()) : lanUrls.length ? h('span', { class: 'seat-pill mp-sig' }, '仅局域网：对方需同时填房间码和下方 ws:// 地址') : null,
-          lanUrls.length ? h('div', { class: 'mp-lan-urls' },
-            h('small', {}, '局域网直连：'),
-            ...lanUrls.slice(0, 2).map((u) => h('button', {
-              class: 'btn mini',
-              onclick: () => navigator.clipboard?.writeText(u).then(() => toast(`<strong>已复制地址：${u}</strong>`, 2000), () => {}),
-            }, u)),
+          where,
+          p2pHub ? h('span', { class: 'seat-pill mp-sig' }, sigText()) : null,
+          lanRoom && isHost && lanUrls.length > 1 ? h('div', { class: 'mp-lan-urls' }, h('small', {}, '其他网卡：'),
+            ...lanUrls.slice(1, 3).map((u) => h('button', { class: 'btn mini', onclick: () => copy(u, '地址') }, u))) : null,
+          !lanRoom && isHost && lanUrls.length ? h('div', { class: 'mp-lan-urls' },
+            h('small', {}, '同一局域网也可直连：'),
+            ...lanUrls.slice(0, 2).map((u) => h('button', { class: 'btn mini', onclick: () => copy(u, '地址') }, u)),
           ) : null,
           h('span', { style: { flex: 1 } }),
           isHost && pickHostSave ? h('button', {

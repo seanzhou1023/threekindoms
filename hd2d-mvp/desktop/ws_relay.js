@@ -133,11 +133,22 @@ function startRelayServer({ port = 0, host = '0.0.0.0' } = {}) {
     );
 
     let role = null, roomCode = null, myPeerId = null;
+    // A room may be named in the address too (ws://host:port/ROOMCODE).
+    const pathRoom = decodeURIComponent((req.url || '').split('?')[0].replace(/^\/+/, '')).trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     const conn = attachWsConnection(socket, {
       onText(raw) {
         let msg; try { msg = JSON.parse(raw); } catch { return; }
         if (!role) {
-          const code = String(msg.room ?? '').trim().toUpperCase();
+          let code = String(msg.room ?? '').trim().toUpperCase() || pathRoom;
+          // A guest who has only the address (LAN direct): the relay's one room. The desktop's own relay only ever has one.
+          if (!code && msg._relay === 'JOIN') {
+            if (rooms.size === 1) code = rooms.keys().next().value;
+            else {
+              conn.sendText(JSON.stringify({ _relay: 'JOIN_ERR', error: rooms.size ? '这个地址上有多个房间，请向房主要房间码' : '这个地址上还没有房间（房主可能已关闭房间）' }));
+              conn.close();
+              return;
+            }
+          }
           if (!code) { conn.sendText(JSON.stringify({ _relay: 'JOIN_ERR', error: '缺少房间码' })); conn.close(); return; }
           if (msg._relay === 'HOST') {
             if (rooms.has(code)) {
