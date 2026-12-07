@@ -39,7 +39,24 @@ const PUBLIC_MQTT_BROKERS = [
 export function openRawSocket(url, protocols) {
   const desk = globalThis.window?.desktop;
   if (desk?.openRoomSocket && /^ws:\/\/(?!127\.0\.0\.1\b|localhost\b)/i.test(url) && !protocols) {
-    return desk.openRoomSocket(url);
+    // Through the desktop shell (desktop/preload.js): one event callback in, plain send / close out.
+    const on = {};
+    let state = 0;
+    const s = desk.openRoomSocket(url, (kind, payload) => {
+      if (kind === 'open') { state = 1; on.open?.(); }
+      else if (kind === 'message') on.message?.(payload);
+      else if (kind === 'error') on.error?.(new Error('socket error'));
+      else if (kind === 'close') { state = 3; on.close?.(); }
+    });
+    return {
+      send: (data) => { if (state === 1) s.send(data); },
+      close: () => { state = 3; s.close(); },
+      get readyState() { return state; },
+      set onopen(fn) { on.open = fn; },
+      set onmessage(fn) { on.message = fn; },
+      set onclose(fn) { on.close = fn; },
+      set onerror(fn) { on.error = fn; },
+    };
   }
   const ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
   ws.binaryType = 'arraybuffer';
@@ -456,26 +473,27 @@ export async function createWsRelayHub(wsUrl, { roomCode = generateRoomCode(), t
   };
 }
 
-export async function connectWsRelayRoom(wsUrl, roomCode, { timeoutMs = 8000 } = {}) {
-  const code = normalizeRoomCode(roomCode);
+export async function connectWsRelayRoom(wsUrl, roomCode = '', { timeoutMs = 8000 } = {}) {
+  let code = normalizeRoomCode(roomCode); // empty: the relay's only room (a LAN host's)
   const sock = openRawSocket(wsUrl);
   const msgHandlers = new Set(), closeHandlers = new Set();
-  let closed = false, peerId = null;
+  let closed = false, peerId = null, joined = false;
 
   await new Promise((resolve, reject) => {
-    const t = setTimeout(() => { sock.close(); reject(new Error(`连接 ${wsUrl} 超时`)); }, timeoutMs);
+    const t = setTimeout(() => { sock.close(); reject(new Error(`连接 ${wsUrl} 超时（请确认地址无误、房主仍在房间里，且房主电脑的防火墙已允许本游戏）`)); }, timeoutMs);
     sock.onopen = () => {
       sock.send(JSON.stringify({ _relay: 'JOIN', room: code }));
     };
     sock.onmessage = (raw) => {
       let msg; try { msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw)); } catch { return; }
-      if (msg._relay === 'JOIN_OK') { peerId = msg.peerId; clearTimeout(t); resolve(); return; }
+      if (msg._relay === 'JOIN_OK') { peerId = msg.peerId; code = normalizeRoomCode(msg.room) || code; joined = true; clearTimeout(t); resolve(); return; }
       if (msg._relay === 'JOIN_ERR') { clearTimeout(t); sock.close(); reject(new Error(msg.error || `房间 ${code} 不存在`)); return; }
       if (msg._relay === 'DATA') { for (const fn of msgHandlers) fn(msg.data); }
     };
     sock.onerror = () => { clearTimeout(t); reject(new Error(`无法连接 ${wsUrl}`)); };
     sock.onclose = () => {
       clearTimeout(t);
+      if (!joined) reject(new Error(`无法连接 ${wsUrl}`));
       if (!closed) { closed = true; for (const fn of closeHandlers) fn(); }
     };
   });
