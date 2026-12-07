@@ -170,7 +170,7 @@ export function makeCamera(wv) {
   // is, the camera still; what he does outside it brings the camera over by the least slide, at the step it has; and once the
   // player has moved the camera himself during that turn it is his until the turn ends. Before, every enemy action re-centred the view.
   let handsKey = null;
-  const turnKey = () => `${field.day}:${field.turn}`, enemyTurn = () => !!human && field.turn !== human && !field.over && !wv.st?.deploying;
+  const turnKey = () => `${field.day}:${field.turn}`, enemyTurn = () => { const ms = wv.mySide(); return !!ms && field.turn !== ms && !field.over && !wv.st?.deploying; };
   const tookCamera = () => { if (enemyTurn()) handsKey = turnKey(); };
   function watch(x, y) {
     if (handsKey === turnKey() || view.tactical || view.closeup) return;
@@ -293,8 +293,8 @@ export function makeCamera(wv) {
   let wide = 0;
   const depthOf = (x, y, z) => -wv.cornerPt.set(x, y, z).applyMatrix4(camera.matrixWorldInverse).z;
   function widen(dt) {
-    let want = 0; const st = wv.st, cells = wv.cells?.range;
-    if (st && cells?.length && human && field.turn === human && !st.busy && !field.over && !view.closeup) {
+    let want = 0; const st = wv.st, cells = wv.cells?.range, ms = wv.mySide();
+    if (st && cells?.length && ms && field.turn === ms && !st.busy && !field.over && !view.closeup) {
       const focus = depthOf(focusAt.x, focusAt.y, focusAt.z);
       for (const c of cells) want = Math.max(want, Math.abs(depthOf(wx(c.x), topY(c.x, c.y), wz(c.y)) - focus) / focus);
       want *= 1.08;

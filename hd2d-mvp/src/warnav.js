@@ -14,7 +14,7 @@ export const edgeScroll = () => read(EDGE_KEY, '0') === '1';
 export const setEdgeScroll = (on) => write(EDGE_KEY, on ? '1' : '0');
 
 export function createWarNav(war, host) {
-  const field = war.field, ours = (u) => (field.human ? u.side === field.human : u.side === 'att');
+  const field = war.field, ours = (u) => { const ms = war.activeSide ?? field.human; return ms ? u.side === ms : u.side === 'att'; };
   // --- The minimap: the ground once, then each frame the generals and the camera's frame over it.
   const box = Object.assign(document.createElement('div'), { className: 'warmini' });
   const cv = Object.assign(document.createElement('canvas'), { width: W * CELL * 2, height: H * CELL * 2 }); // drawn at 2× for sharp dots

@@ -48,7 +48,7 @@ import { uiSizeOn, uiSizeLabel, uiSizeNote, onUiZoom, cycleUiSize } from './uisc
 import { RECORD_ACTIONS, recordAction, recordKey, configureRecordButton, resetRecordButtons } from './padrecords.js';
 import { controls, quickSaveKey } from './controls.js';
 import { createPad, sendKey, walk, focusFirst, firstIn, focusables, isControl, shown, glyphOf } from './pad.js';
-import { fresh as freshInput, padPressed, GUARD } from './commitguard.js';
+import { stage as markCommitStage, fresh as freshInput, padPressed, GUARD } from './commitguard.js';
 import { PREF, readFlag, writeFlag, readPref, writePref } from './prefs.js';
 
 const { name, cityName, NONE } = G;
@@ -219,6 +219,80 @@ const toggleHd2d = () => { post.setEnabled(!post.enabled); writeFlag(PREF.hd2d, 
 // null outside a war, or every `mode === war` check would pass and reach into a missing war map (思念漂泊凛冬@bilibili, D86: a
 // mouse leaving the canvas during the boot threw from war.hoverCell).
 let mode, g = null, sel = null, war = null;
+// Multiplayer viewer perspective & per-faction UI memory (Phase 1 Local Hotseat & Phase 2 Ready).
+let lastConfirmedViewer = null;
+const poseByFaction = new Map(), selByFaction = new Map(), lastWhoByFaction = new Map(), lastMarkByFaction = new Map(), allyAskedTurn = new Map();
+const isMulti = (gs = g) => G.isMultiplayer(gs);
+const viewerOf = (gs = g) => {
+  if (!gs) return 0;
+  if (Number.isInteger(gs.viewer) && gs.factions[gs.viewer]) return gs.viewer;
+  if (G.isHuman(gs, gs.current) && gs.factions[gs.current]?.ruler != null) return gs.current;
+  return G.aliveHumans(gs)[0] ?? gs.player;
+};
+function setViewer(f) {
+  if (!g || f == null || !g.factions[f]) return;
+  if (Number.isInteger(g.viewer) && g.viewer !== f && mode === strategy && document.body.dataset.screen === 'strategy') {
+    poseByFaction.set(g.viewer, strategy.pose());
+    if (sel != null) selByFaction.set(g.viewer, sel);
+  }
+  Object.defineProperty(g, 'viewer', { value: f, writable: true, configurable: true, enumerable: false });
+  const padIdx = g.seats?.[f]?.pad;
+  pad?.setSeatPad?.(Number.isInteger(padIdx) ? padIdx : null);
+}
+const strictFog = () => isMulti() && g?.rules?.fogOfWar === 'strict' && g?.rules?.preset !== 'coop';
+const curtainOn = () => isMulti() && g?.rules?.preset !== 'coop' && !window.__noCurtain && G.aliveHumans(g).length > 1;
+const seatBadge = (f, gs = g) => gs?.seats?.[f]?.name ?? null;
+function resetMultiUiMemory() {
+  lastConfirmedViewer = null;
+  poseByFaction.clear(); selByFaction.clear(); lastWhoByFaction.clear(); lastMarkByFaction.clear(); allyAskedTurn.clear();
+  pad?.setSeatPad?.(null);
+}
+function pushDigest(f, html) {
+  if (!g || !isMulti() || !G.isHuman(g, f) || g.factions[f]?.ruler == null) return;
+  const list = ((g.digests ||= {})[f] ||= []);
+  list.push(html);
+  if (list.length > 24) list.shift();
+}
+async function flushDigest(f) {
+  const list = g?.digests?.[f];
+  if (!list?.length) return;
+  const items = list.splice(0, list.length);
+  await modal(`${factionName(f)} · 上轮军情`, (close) => [
+    h('div', { class: 'logbook' }, ...items.map((x) => h('p', { html: x }))),
+    h('div', { class: 'foot' }, h('button', { class: 'btn primary', onclick: () => close(true) }, '知道了')),
+  ]);
+}
+async function handoffCurtain(f, subtitle = '', { force = false } = {}) {
+  if (!g || f == null || !G.isHuman(g, f) || g.factions[f]?.ruler == null) return;
+  setViewer(f);
+  if (!force && (!curtainOn() || lastConfirmedViewer === f)) { lastConfirmedViewer = f; return; }
+  const ruler = g.factions[f].ruler, col = colorOf(f), badge = seatBadge(f);
+  $('#tip').hidden = true;
+  await new Promise((resolve) => {
+    let closed = false;
+    const go = (e) => {
+      if (closed || (e && !freshInput(e))) return;
+      closed = true;
+      removeEventListener('keydown', onKey, true);
+      box.remove();
+      lastConfirmedViewer = f;
+      resolve();
+    };
+    const onKey = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); go(e); } };
+    const btn = h('button', { class: 'btn primary arming', style: { fontSize: '18px', padding: '9px 32px' }, onclick: (e) => go(e) }, `我是${name(ruler)} · 开始行动`);
+    const box = h('div', { class: 'handoff-curtain', role: 'dialog', 'aria-modal': 'true', 'aria-label': `交接给${name(ruler)}` },
+      h('div', { class: 'panel handoff-card', style: { '--c': col } },
+        badge ? h('span', { class: 'handoff-seat' }, badge) : null,
+        h('div', { class: 'handoff-fig' }, figure(ruler)),
+        h('h2', {}, `${name(ruler)}军`),
+        subtitle ? h('p', { class: 'handoff-sub' }, subtitle) : null,
+        h('p', { class: 'handoff-hint' }, `请将设备交给${badge ? ` ${badge}（${name(ruler)}）` : name(ruler)}${Number.isInteger(g.seats?.[f]?.pad) ? ` · 使用手柄 ${g.seats[f].pad + 1}` : ''}`),
+        btn));
+    document.body.append(box);
+    markCommitStage();
+    setTimeout(() => { if (!closed) { btn.classList.remove('arming'); addEventListener('keydown', onKey, true); btn.focus({ preventScroll: true }); } }, GUARD);
+  });
+}
 let warNav = null; // the 3D war map's minimap, edge markers and edge scrolling (src/warnav.js); none on the flat map
 let warRoster = null; // the war map's friendly general roster on the left (src/warroster.js), both 3D and flat
 // The 战略地图's UI colours turn with the map's month (ui.css body[data-season]): a new season eases in with it, unless the
@@ -249,7 +323,7 @@ const strategy = await createStrategyShell({
     return createStrategy({ ...c, T, sand });
   },
   stage: stageMap,
-  home: () => (g ? sel ?? g.factions[g.player]?.city ?? null : null),
+  home: () => (g ? sel ?? g.factions[viewerOf()]?.city ?? null : null),
   onFail: (kind) => toast(kind === 'flat' ? `<em>平面地图加载失败</em>${PIN_FLAT ? '' : '，改用3D地图'}` : '<em>3D地图加载失败</em>，继续使用平面地图', 4000),
 });
 const tview = createTacticalView(T, sprites);
@@ -286,7 +360,7 @@ function settleMap() { strategy.retry(); if (mode === strategy && document.body.
 // A switch waits for the map to be on screen with nothing running on it: no command, dialog or map pick is broken off, an AI turn's war
 // plays out on the map it began on, and the start of the player's turn (its month's events, on <body> and not blocking(), then the banner)
 // and 欣赏模式 are left alone. Then a fade over it, the player's input held; on the title its art covers the map, so no fade.
-const mapCalm = () => mode === strategy && !commandOpen() && !$('#fade.on') && (document.body.dataset.screen === 'title' || (document.body.dataset.screen === 'strategy' && !!g && g.current === g.player && !!endPlayer && !scenic && !$('.banner')));
+const mapCalm = () => mode === strategy && !commandOpen() && !$('#fade.on') && (document.body.dataset.screen === 'title' || (document.body.dataset.screen === 'strategy' && !!g && G.isHuman(g, g.current) && !!endPlayer && !scenic && !$('.banner') && !$('.handoff-curtain')));
 async function stageMap(swap, still) {
   while (still() && !mapCalm()) await sleep(120);
   if (!still()) return;
@@ -329,7 +403,7 @@ function autoPut() {
   try {
     if (!g) return;
     if (inWar()) { if (!suspendBlocked() && !peekSuspend() && suspend(g, warCtx.w, warCtx.field, { ...warCtx, yaw: war.yaw })) autoHeld = true; return; }
-    if (document.body.dataset.screen === 'strategy' && g.current === g.player && !busy && !blocking()) G.saveAuto(g);
+    if (document.body.dataset.screen === 'strategy' && G.isHuman(g, g.current) && !busy && !blocking() && !$('.handoff-curtain')) G.saveAuto(g);
   } catch { /* storage full or closed: the page may still come back */ }
 }
 function autoTake() { G.dropAuto(); if (autoHeld) { autoHeld = false; dropSuspend(); } }
@@ -421,7 +495,7 @@ function showTip(hit, e) {
     const c = g.cities[hit.id];
     tip.hidden = false;
     // a rival's numbers as his city panel gives them: once scouted (cityKnown), not before (阿拉神丁@qq, 2026-11-19)
-    tip.innerHTML = `<b>${cityName(c.id)}</b> <span style="color:${colorOf(c.faction)}">${factionName(c.faction)}</span><br>${cityKnown(c.id) ? `${c.officers.length}将　兵${G.troopsOf(g, c)}` : '未侦察'}${c.faction === g.player ? `<br>金${c.gold} 米${c.rice}` : ''}`;
+    tip.innerHTML = `<b>${cityName(c.id)}</b> <span style="color:${colorOf(c.faction)}">${factionName(c.faction)}</span><br>${cityKnown(c.id) ? `${c.officers.length}将　兵${G.troopsOf(g, c)}` : '未侦察'}${c.faction === viewerOf() ? `<br>金${c.gold} 米${c.rice}` : ''}`;
     placeTip(tip, e);
   } else if (mode === war && hit?.tip && !blocking()) {
     tip.hidden = false; tip.innerHTML = hit.tip; placeTip(tip, e);
@@ -481,10 +555,10 @@ addEventListener('blur', () => { threatHeld = false; threatView(); });
 // [ and ]: the previous and the next of our generals, as LB / RB on a pad (padCycle), on the commands step only: while a target is
 // being chosen or an attack or 计略 is asked about, the keys do nothing (D32 §5).
 function keyCycle(d) {
-  if (mode !== war || blocking()) return;
-  const f = war.field, st = war.st, mine = f.alive.filter((u) => u.side === f.human); if (!mine.length || st.busy) return;
+  if (mode !== war || blocking() || $('.handoff-curtain')) return;
+  const f = war.field, st = war.st, side = war.activeSide ?? f.human, mine = f.alive.filter((u) => u.side === side); if (!mine.length || st.busy) return;
   if (st.cast != null || st.confirm || st.strike || st.atkList || st.menu) return;
-  if (!(f.turn === f.human || st.deploying)) return;
+  if (!(f.turn === side || st.deploying)) return;
   const i = mine.indexOf(st.sel), u = mine[(i + d + mine.length) % mine.length];
   if (st.sel && st.sel !== u && !st.deploying) war.cancel?.();
   Promise.resolve(war.clickCell(u.x, u.y)).finally(() => war.keepInView?.(u));
@@ -500,7 +574,7 @@ addEventListener('keydown', (e) => {
 }, true);
 addEventListener('keydown', (e) => {
   audio.unlock();
-  if (e.target.tagName === 'INPUT' || $('.shade')) return;
+  if (e.target.tagName === 'INPUT' || $('.shade') || $('.handoff-curtain')) return;
   const k = keyName(e);
   // 欣赏模式: V or Esc leaves it; only the view's own keys (pan, turn, reset, HD-2D, roads) work while the HUD is away.
   if (scenic) { if (k === 'v' || k === 'escape') { e.preventDefault(); setScenic(false); return; } if (!/^[wasdqehgc]$/.test(k)) return; }
@@ -853,8 +927,8 @@ function cursorShow() {
   const on = pad.active && padZone() === 'map';
   padRing.hidden = !(on && mode === strategy && cur.cid != null);
   if (!on) { if (mode === war && cur.cell && war) war.hoverCell(null); if (mode === strategy && pad.active) strategy.hoverId?.(null); if (pad.active) $('#tip').hidden = true; cur.hit = null; return; }
-  if (mode === strategy) { if (cur.cid == null || !g?.cities[cur.cid]) cur.cid = sel ?? g?.factions[g.player]?.city ?? null; if (cur.cid != null) setCity(cur.cid); }
-  else if (mode === war) { const f = war.field, s = war.st.sel; if (!cur.cell || !f.inside(cur.cell.x, cur.cell.y)) { const u = s && !s.gone ? s : f.alive.find((x) => x.side === f.human) ?? f.alive[0]; cur.cell = u ? { x: u.x, y: u.y } : { x: 0, y: 0 }; } setCell(cur.cell); }
+  if (mode === strategy) { if (cur.cid == null || !g?.cities[cur.cid]) cur.cid = sel ?? g?.factions[viewerOf()]?.city ?? null; if (cur.cid != null) setCity(cur.cid); }
+  else if (mode === war) { const f = war.field, s = war.st.sel, side = war.activeSide ?? f.human; if (!cur.cell || !f.inside(cur.cell.x, cur.cell.y)) { const u = s && !s.gone ? s : f.alive.find((x) => x.side === side) ?? f.alive[0]; cur.cell = u ? { x: u.x, y: u.y } : { x: 0, y: 0 }; } setCell(cur.cell); }
 }
 function setCity(cid) {
   cur.cid = cid; strategy.hoverId?.(cid);
@@ -921,7 +995,7 @@ function mapConfirm() {
   const c = cur.cell; if (!c || !war) return cursorShow();
   const st = war.st, s = st.sel;
   // A second press on the general in hand goes into his commands (计略, 退却, the village's shop or clinic).
-  if (s && !s.gone && s.x === c.x && s.y === c.y && s.side === war.field.human && st.cast == null && !st.deploying) {
+  if (s && !s.gone && s.x === c.x && s.y === c.y && s.side === (war.activeSide ?? war.field.human) && st.cast == null && !st.deploying) {
     // In his card (D32: the same place whoever he is).
     const b = [$('.unitpanel:not(.compare) .acts'), $('.actpanel .ap-body')].map((el) => el && firstIn(el)).find(Boolean);
     if (b) { $('#tip').hidden = true; b.focus(); return; }
@@ -934,7 +1008,7 @@ function padCycle(d) {
   if (mode === strategy) {
     const tabs = $$('.dock .tabs .btn');
     if (tabs.length) { commandDock.cycle?.(d); return; }
-    const mine = G.citiesOf(g, g.player).map((c) => c.id).sort((p, q) => p - q); if (!mine.length) return;
+    const mine = G.citiesOf(g, viewerOf()).map((c) => c.id).sort((p, q) => p - q); if (!mine.length) return;
     const i = mine.indexOf(cur.cid), next = mine[(i + d + mine.length) % mine.length];
     setCity(next); onCity(next);
     return;
@@ -942,11 +1016,11 @@ function padCycle(d) {
   if (mode !== war) return;
   // Not while a 计略, its target or an attack is being chosen or asked about, as the keys' [ and ] (keyCycle, D32 §5): the step
   // on screen is his, and a click on another of ours there would be taken as a target or drop the step.
-  const f = war.field, st = war.st, mine = f.alive.filter((u) => u.side === f.human); if (!mine.length || blocking()) return;
+  const f = war.field, st = war.st, side = war.activeSide ?? f.human, mine = f.alive.filter((u) => u.side === side); if (!mine.length || blocking()) return;
   if (st.cast != null || st.confirm || st.strike || st.atkList || st.menu) return;
   const i = mine.indexOf(st.sel), u = mine[(i + d + mine.length) % mine.length];
   setCell(u); // the cursor goes to him even while the enemy acts or a move plays out: only the selecting waits
-  if (!st.busy && (f.turn === f.human || st.deploying)) Promise.resolve(war.clickCell(u.x, u.y)).finally(() => padZone() === 'map' && setCell(u));
+  if (!st.busy && (f.turn === side || st.deploying)) Promise.resolve(war.clickCell(u.x, u.y)).finally(() => padZone() === 'map' && setCell(u));
 }
 
 // The war camera frames units between the top bar and the bottom panels, measured as they change.
@@ -969,7 +1043,7 @@ function frameWar() {
 async function endDay() {
   if (!war) return;
   if (PHONE) {
-    const f = war.field, pool = f.pool[f.human];
+    const f = war.field, pool = f.pool[war.activeSide ?? f.human];
     if (!(await confirmBox('结束本日', `我军机动力还剩 ${pool}。结束后轮到敌军行动，不能撤回。`))) return;
   }
   war?.endTurn();
@@ -1166,7 +1240,7 @@ function artDialog() {
 if (artLost()) setTimeout(() => toast('旧版立绘已不在这台电脑上，换回了铁线工笔；可以在「☰ 系统 → 立绘」重新导入', 6000), 2500);
 const SHAKES = [[1, '标准'], [0.4, '减弱'], [0, '关']], shakeText = () => (SHAKES.find(([v]) => v === shakeLevel()) ?? SHAKES[0])[1];
 // 镜头复位 (系统 menu, or C): on the strategy map the city in play (the map's own selection is cleared while an AI war plays), else the ruler's.
-const resetCamera = () => mode?.resetView?.(mode === strategy ? sel ?? g?.factions[g.player]?.city : undefined);
+const resetCamera = () => mode?.resetView?.(mode === strategy ? sel ?? g?.factions[viewerOf()]?.city : undefined);
 // Low-frequency switches live behind one 系统 button so they never sit over the field or a unit label.
 let sysTab = null; // the phone's 系统 menu: the tab last looked at
 // The desktop window (desktop/preload.js); a browser, a phone and the Android package have none, and show neither row.
@@ -1489,6 +1563,11 @@ function sysButtons() {
       '原版：智力80以下的武将可入书馆学习，电脑也会　不能：敌我都不能读书，「书馆」变灰。随本局记录保存') : '',
     g ? item(() => `记录消耗 ${g.freeSave ? '免费' : '原版'}`, (b) => { g.freeSave = !g.freeSave; b.textContent = `记录消耗 ${g.freeSave ? '免费' : '原版'}`; markFreeSave(); },
       '原版：每次记录消耗一张命令书　免费：不消耗。随本局记录保存') : '',
+    g && isMulti() ? item(() => `同屏模式 ${(g.rules ||= {}).preset === 'coop' ? '合作' : '竞技'}`, (b) => {
+      const r = (g.rules ||= {}); r.preset = r.preset === 'coop' ? 'competitive' : 'coop'; r.fogOfWar = r.preset === 'coop' ? 'standard' : 'strict';
+      b.textContent = `同屏模式 ${r.preset === 'coop' ? '合作' : '竞技'}`;
+      if (document.body.dataset.screen === 'strategy') { strategy.refresh(g); hud(); }
+    }, '竞技：严密迷雾 + 回合交接遮罩　合作：人类君主共享侦察视野，回合切换免遮罩') : '',
     ), group('记录',
     g ? recordItem('save',
       '进度不会自动保存。在八个记录位置之一保存当前进度（消耗一张命令书，开启免费记录时不消耗；与城市菜单「城 → 记录」相同；己方回合、战略地图上可用）') : '',
@@ -1537,11 +1616,11 @@ function sysButtons() {
 // 系统 → 记录进度 runs the city menu's 记录 (one 命令书, as the original) from wherever the player is on the 战略地图, and says
 // why not elsewhere (feedback F03, 2026-11-02: players found only 读取 in 系统 and lost their progress closing the window).
 const inWar = () => !!g && document.body.dataset.screen === 'war';
-const saveCity = () => (sel != null && mineCity(sel) ? sel : g.factions[g.player].city);
+const saveCity = () => (sel != null && mineCity(sel) ? sel : g.factions[viewerOf()].city);
 function saveBlocked() {
   if (inWar()) return '战争中不能记录：可用「☰ 系统 → 中断战斗」暂离，或战后回到战略地图，在己方回合记录';
   if (g.over || document.body.dataset.screen !== 'strategy') return '现在不能记录';
-  if (g.current !== g.player || !endPlayer) return '电脑行动中：到己方回合再记录';
+  if (!G.isHuman(g, g.current) || !endPlayer || $('.handoff-curtain')) return '电脑行动中：到己方回合再记录';
   if (busy || mapPick || blocking()) return '请先完成当前命令';
   if (g.books <= 0) return '本月命令书已用完：下月己方回合再记录';
   return null;
@@ -1551,7 +1630,14 @@ function saveBlocked() {
 const writeRecord = (n) => { if (g.freeSave) return G.save(g, n); g.books--; const ok = G.save(g, n); g.books++; return ok; };
 const SLOT_NAMES = '一二三四五六七八九十';
 const stamp = (t) => { if (!t) return '旧版记录'; const d = new Date(t), p = (n) => String(n).padStart(2, '0'); return `${d.getMonth() + 1}月${d.getDate()}日 ${p(d.getHours())}:${p(d.getMinutes())}`; };
-const recordLine = (s) => `${s.year}年${s.month + 1}月 · ${name(s.factions[s.player].ruler)} · ${G.citiesOf(s, s.player).length}城`;
+const recordRulers = (s) => {
+  if (G.isMultiplayer(s)) {
+    const live = G.aliveHumans(s), list = live.length ? live : G.humanFactions(s);
+    return `${list.map((f) => name(s.factions[f]?.ruler ?? s.factions[f]?.fallen ?? 0)).join('／')} · ${list.length}人同屏`;
+  }
+  return `${name(s.factions[s.player].ruler)} · ${G.citiesOf(s, s.player).length}城`;
+};
+const recordLine = (s) => `${s.year}年${s.month + 1}月 · ${recordRulers(s)}`;
 const recordName = (n) => n === 'quick' || n == null ? '快捷存档' : `记录${SLOT_NAMES[n - 1]}`;
 const recordAt = (n) => n === 'quick' ? G.loadQuick() : G.load(n);
 // 'load' picks a filled slot to resume; 'save' picks any slot to write, and asks before overwriting another record.
@@ -1674,7 +1760,7 @@ window.__nativeBack = () => {
   if (blocking() || $('.shade, .vig, .panel.msg, .aiturn') || scenic || busy || mapPick || !shellQuit()) return esc();
   if (screen === 'title' && $('.tt.menu-on')) return quitGame({ asked: true });
   if (screen === 'setup') return [...document.querySelectorAll('.setup-foot .btn')].find((b) => b.textContent === zh('返回'))?.click(); // 返回 to the title, where Esc had no answer
-  if (screen === 'strategy' && mode === strategy && g && g.current === g.player && !tabOpen) {
+  if (screen === 'strategy' && mode === strategy && g && G.isHuman(g, g.current) && !tabOpen) {
     if (sel != null && !PHONE) { onCity(null); return; } // the city put away, as the pad's B (padCancel); a phone always has one chosen (onCity)
     return quitGame({ asked: true });
   }
@@ -1760,8 +1846,8 @@ async function title() {
         if (result?.record) begin(result.record.g, true, result.record);
         else { toast(result?.changed ? '<em>中断战斗已改变，请重新选择</em>' : '<em>中断的战斗已无法读取</em>', 3000); title(); }
       } }, '继续战斗',
-        h('small', {}, `${cityName(held.war.city)}之战 · 第${held.field.day}日 · ${held.g.year}年${held.g.month + 1}月 · ${name(held.g.factions[held.g.player].ruler)}`)) : null,
-      saved ? h('button', { class: 'btn', onclick: () => { audio.unlock(); begin(saved, true); } }, saved.auto ? '继续上次' : '继续记录', h('small', {}, `${saved.auto ? '离开时的进度' : recordName(saved.slot)} · ${saved.year}年${saved.month + 1}月 · ${name(saved.factions[saved.player].ruler)}`)) : null,
+        h('small', {}, `${cityName(held.war.city)}之战 · 第${held.field.day}日 · ${held.g.year}年${held.g.month + 1}月 · ${G.isMultiplayer(held.g) ? '同屏对战' : name(held.g.factions[held.g.player].ruler)}`)) : null,
+      saved ? h('button', { class: 'btn', onclick: () => { audio.unlock(); begin(saved, true); } }, saved.auto ? '继续上次' : '继续记录', h('small', {}, `${saved.auto ? '离开时的进度' : recordName(saved.slot)} · ${recordLine(saved)}`)) : null,
       count > 1 ? h('button', { class: 'btn', onclick: async () => {
         audio.unlock(); const pick = await pickSlot('load', list, saved.slot); if (!pick) return;
         const current = recordAt(pick.n);
@@ -1786,6 +1872,7 @@ async function setup() {
   // The rule switches start as the player left them last time (src/prefs.js), each shown pressed or not; the 难度 and the 秘技 do not.
   const opts = (() => { try { const o = JSON.parse(readPref(PREF.setup)); return o && typeof o === 'object' ? o : {}; } catch { return {}; } })();
   let level = 1, ruler = null, cheat = false;
+  let mpMode = false, mpRulers = [], mpPreset = 'competitive', mpVictory = 'unify', mpBindPad = false;
   let { ageless = false, noWarDeath = false, sangu = false, freeSave = false, warlike = false, noStudy = false } = Object.fromEntries(Object.entries(opts).map(([k, v]) => [k, v === true]));
   const keepOpts = () => writePref(PREF.setup, JSON.stringify({ ageless, noWarDeath, sangu, freeSave, warlike, noStudy }));
   const pressed = (b, on) => { b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); keepOpts(); };
@@ -1842,8 +1929,55 @@ async function setup() {
     if (typed.length === 12 && typed.every((k, i) => k === code[i % 4])) { typed.length = 0; if (!(cheat && level === 0)) { setCheat(true); toast('<strong>秘技成立：君主所在城 金米全满</strong>'); } }
   };
   addEventListener('keydown', onCode);
-  const rulers = h('div', { class: 'rulers' });
-  const start = h('button', { class: 'btn primary', disabled: true, style: { fontSize: '20px', padding: '10px 40px', letterSpacing: '8px' }, onclick: () => { if (start.disabled) return; start.disabled = true; const ng = G.newGame(ruler, level); if (cheat && level === 0) G.maxRulerCity(ng); if (ageless) ng.ageless = true; if (noWarDeath) ng.noWarDeath = true; if (sangu) ng.sangu = true; if (freeSave) ng.freeSave = true; if (warlike) ng.warlike = true; if (noStudy) ng.noStudy = true; begin(ng, false); } }, '开始');
+  const rulers = h('div', { class: 'rulers' }), headingRulers = h('h2', {}, '选择君主');
+  const mpBar = h('div', { class: 'setup-mp', hidden: true });
+  const modeBar = h('div', { class: 'setup-modes' });
+  const syncStartBtn = () => {
+    rulers.classList.toggle('h-picked', mpMode ? mpRulers.length > 0 : ruler != null);
+    if (!mpMode) {
+      start.disabled = ruler == null;
+      start.textContent = ruler == null ? '开始' : `${name(D.factions[ruler].ruler)} · 出征`;
+      headingRulers.textContent = '选择君主';
+    } else {
+      start.disabled = mpRulers.length < 2;
+      start.textContent = mpRulers.length < 2 ? '请至少选择 2 位君主' : `${mpRulers.slice(0, 3).map((f) => name(D.factions[f].ruler)).join(' · ')}${mpRulers.length > 3 ? ` 等${mpRulers.length}人` : ''} · 同屏出征`;
+      headingRulers.textContent = `选择参战君主（已选 ${mpRulers.length} 人）`;
+    }
+  };
+  const drawModes = () => {
+    modeBar.replaceChildren(
+      h('button', { class: `btn ${!mpMode ? 'on' : ''}`, 'aria-pressed': String(!mpMode), onclick: () => { if (!mpMode) return; mpMode = false; mpBar.hidden = true; drawModes(); keep(rulers, drawRulers); syncStartBtn(); } }, '单人征战'),
+      h('button', { class: `btn ${mpMode ? 'on' : ''}`, 'aria-pressed': String(mpMode), onclick: () => { if (mpMode) return; mpMode = true; if (ruler != null && !mpRulers.includes(ruler)) mpRulers = [ruler]; mpBar.hidden = false; drawModes(); drawMpBar(); keep(rulers, drawRulers); syncStartBtn(); } }, '同屏多人（2–7人）'),
+    );
+  };
+  const drawMpBar = () => {
+    const padCount = pad.connectedCount?.() ?? 0;
+    mpBar.replaceChildren(
+      h('button', { class: `btn ${mpPreset === 'competitive' ? 'on' : ''}`, 'aria-pressed': String(mpPreset === 'competitive'), title: '开启回合交接隐私遮罩，未侦察敌城隐藏忠诚与兵力', onclick: () => { mpPreset = 'competitive'; drawMpBar(); } }, '竞技对战 · 严密迷雾'),
+      h('button', { class: `btn ${mpPreset === 'coop' ? 'on' : ''}`, 'aria-pressed': String(mpPreset === 'coop'), title: '真人君主共享侦察情报，回合切换免遮罩，适合并肩对抗好战电脑', onclick: () => { mpPreset = 'coop'; drawMpBar(); } }, '合作同玩 · 免遮罩'),
+      h('button', { class: `btn ${mpVictory === 'lastHuman' ? 'on' : ''}`, 'aria-pressed': String(mpVictory === 'lastHuman'), title: '切换胜利条件：占领全部城池一统天下，或击败其余真人玩家即获胜', onclick: () => { mpVictory = mpVictory === 'unify' ? 'lastHuman' : 'unify'; drawMpBar(); } }, mpVictory === 'lastHuman' ? '胜利：击败其余玩家' : '胜利：一统天下'),
+      padCount >= 2 || mpBindPad ? h('button', { class: `btn ${mpBindPad ? 'on' : ''}`, 'aria-pressed': String(mpBindPad), title: '将 1P、2P… 分别绑定到第 1、2… 个连接的手柄（白兵战可左右同步双控）', onclick: () => { mpBindPad = !mpBindPad; drawMpBar(); } }, mpBindPad ? `手柄：按1P–${Math.max(2, padCount)}P独立绑定` : '手柄：共用键鼠／手柄') : null,
+    );
+  };
+  const start = h('button', { class: 'btn primary', disabled: true, style: { fontSize: '20px', padding: '10px 40px', letterSpacing: '6px' }, onclick: () => {
+    if (start.disabled) return;
+    start.disabled = true;
+    let ng;
+    if (mpMode) {
+      const seats = Object.fromEntries(mpRulers.map((f, i) => [f, { seat: i + 1, name: `${i + 1}P`, pad: mpBindPad ? i : null }]));
+      ng = G.newGame(mpRulers, level, undefined, { mode: 'hotseat', seats, rules: { preset: mpPreset, fogOfWar: mpPreset === 'coop' ? 'standard' : 'strict', victory: mpVictory } });
+    } else {
+      ng = G.newGame(ruler, level);
+    }
+    if (cheat && level === 0) G.maxRulerCity(ng);
+    if (ageless) ng.ageless = true;
+    if (noWarDeath) ng.noWarDeath = true;
+    if (sangu) ng.sangu = true;
+    if (freeSave) ng.freeSave = true;
+    if (warlike) ng.warlike = true;
+    if (noStudy) ng.noStudy = true;
+    begin(ng, false);
+  } }, '开始');
   // The original's order, then a pack's houses (7, the unowned, is never one).
   const houses = [4, 2, 3, 1, 6, 5, 0, ...D.factions.slice(8).map((f) => f.id)];
   if (houses.length > 7) rulers.style.setProperty('--n', houses.length <= 10 ? houses.length : Math.ceil(houses.length / 2));
@@ -1851,15 +1985,25 @@ async function setup() {
   const drawRulers = () => rulers.replaceChildren(...houses.map((f) => {
     const fac = D.factions[f], cs = D.cities.filter((c) => c.faction === f), offs = cs.reduce((a, c) => a + c.officers.length, 0);
     const o = D.officers[fac.ruler];
-    return h('div', { class: `panel ruler ${ruler === f ? 'on' : ''}`, style: { '--c': colorOf(f) }, 'aria-pressed': ruler === f ? 'true' : 'false', title: ruler === f ? '再次点击开始' : `选择${name(fac.ruler)}`,
-      ...pressable(() => { if (ruler === f) return start.click(); ruler = f; start.disabled = false; start.textContent = `${name(fac.ruler)} · 出征`; keep(rulers, drawRulers); }) },
+    const idx = mpMode ? mpRulers.indexOf(f) : -1;
+    const isOn = mpMode ? idx >= 0 : ruler === f;
+    return h('div', { class: `panel ruler ${isOn ? 'on' : ''}`, 'data-seat': mpMode && idx >= 0 ? `${idx + 1}P` : null, style: { '--c': colorOf(f) }, 'aria-pressed': isOn ? 'true' : 'false', title: mpMode ? (isOn ? `已选为 ${idx + 1}P（点击取消）` : `点击加入 ${mpRulers.length + 1}P：${name(fac.ruler)}`) : (ruler === f ? '再次点击开始' : `选择${name(fac.ruler)}`),
+      ...pressable(() => {
+        if (mpMode) {
+          if (idx >= 0) mpRulers.splice(idx, 1); else mpRulers.push(f);
+          syncStartBtn(); keep(rulers, drawRulers);
+          return;
+        }
+        if (ruler === f) return start.click();
+        ruler = f; syncStartBtn(); keep(rulers, drawRulers);
+      }) },
       figure(fac.ruler), h('i', { class: 'chip' }),
       h('div', { class: 'meta' }, h('b', {}, name(fac.ruler)),
         h('div', { class: 'rstat' }, h('span', {}, '武', h('em', {}, o.war)), h('span', {}, '智', h('em', {}, o.int)), h('span', {}, '德', h('em', {}, o.virtue))),
         h('small', {}, `${cs.length}城 · ${offs}将`), h('small', { class: 'towns' }, cs.map((c) => c.name).join(' · '))));
   }));
-  drawRulers();
-  root().append(sysButtons(), files.titleArt ? h('div', { class: 'title-art', style: { backgroundImage: `url(${files.titleArt})`, position: 'fixed', filter: 'blur(3px) brightness(.55)' } }) : null, h('div', { class: 'setup' }, h('h2', {}, '选择难度'), levels, h('div', { class: 'setup-opts' }, agelessBtn, noDeathBtn, sanguBtn, warlikeBtn, noStudyBtn, freeSaveBtn), optNote, h('h2', {}, '选择君主'), rulers,
+  drawModes(); drawMpBar(); drawRulers();
+  root().append(sysButtons(), files.titleArt ? h('div', { class: 'title-art', style: { backgroundImage: `url(${files.titleArt})`, position: 'fixed', filter: 'blur(3px) brightness(.55)' } }) : null, h('div', { class: 'setup' }, modeBar, h('h2', {}, '选择难度'), levels, h('div', { class: 'setup-opts' }, agelessBtn, noDeathBtn, sanguBtn, warlikeBtn, noStudyBtn, freeSaveBtn), mpBar, optNote, headingRulers, rulers,
     h('div', { class: 'setup-foot' }, h('button', { class: 'btn', onclick: title }, '返回'), start)));
 }
 
@@ -1873,6 +2017,10 @@ async function begin(state, loaded, resume = null, { keepSuspend = false, notice
     g = loaded && !resume && !new URLSearchParams(location.search).has('fixedseed') ? G.reseed(state) : state;  // ?fixedseed: replay a record exactly
     desk?.setUnsaved(true); // closing the window now asks first
     await fade(true);
+    resetMultiUiMemory();
+    G.syncPrimaryPlayer(g);
+    const startViewer = G.isHuman(g, g.current) ? g.current : G.aliveHumans(g)[0] ?? g.player;
+    setViewer(startViewer);
     document.body.dataset.screen = 'strategy';
     setMode(strategy); strategy.refresh(g); sel = null; playerPose = null;
     // 道路总览 and 势力范围 as left last time (src/prefs.js), from the campaign's first screen: the title's map shows neither.
@@ -1881,7 +2029,7 @@ async function begin(state, loaded, resume = null, { keepSuspend = false, notice
     if (strategy.territoryOn !== readFlag(PREF.territory)) strategy.territory(readFlag(PREF.territory));
     hud.log = [];  // the log belongs to this game: not to one finished or left before it (title → 继续记录 after an ending)
     resetFormations(); // the formations deployed last belong to this game too (src/tacticalhud.js)
-    strategy.resetView(); strategy.focusCity(g.factions[g.player].city);
+    strategy.resetView(); strategy.focusCity(g.factions[startViewer]?.city ?? g.factions[g.player].city);
     hud(); audio.playBgm('bgm-strategy');
   } catch (error) {
     if (!pendingRaw) throw error;
@@ -1910,7 +2058,14 @@ async function begin(state, loaded, resume = null, { keepSuspend = false, notice
     if (notices.length) toast(`<em>${notices.join('；')}</em>`, 6000);
     await fade(false); // a resumed war fades in on its own field (fieldWar)
   }
-  if (!loaded) await message('出征', `${g.year}年，天下大乱。${name(g.factions[g.player].ruler)}于${cityName(g.factions[g.player].city)}起兵，志在一统三十州。<br>每月君主领取<b>命令书</b>，按占城数发放；用尽即结束本月行动。<br>进度<b>不会自动保存</b>：在己方城市选「城 → 记录」，或「☰ 系统 → 记录进度」存档（${g.freeSave ? '不耗命令书' : '消耗 1 张命令书'}）。`, g.factions[g.player].ruler);
+  if (!loaded) {
+    if (isMulti()) {
+      const lords = G.aliveHumans(g).map((f) => `${seatBadge(f) ? `${seatBadge(f)} ` : ''}${name(g.factions[f].ruler)}（${cityName(g.factions[f].city)}）`).join('、');
+      await message('群雄同屏', `${g.year}年，天下大乱。<br>参战君主：<b>${lords}</b>。<br>各势力按当月顺位轮流执政${g.rules?.preset === 'coop' ? '（合作模式：共享侦察视野、免遮罩切换）' : '（竞技模式：交接遮罩保护各自钱粮与军情）'}。`, g.factions[viewerOf()].ruler);
+    } else {
+      await message('出征', `${g.year}年，天下大乱。${name(g.factions[g.player].ruler)}于${cityName(g.factions[g.player].city)}起兵，志在一统三十州。<br>每月君主领取<b>命令书</b>，按占城数发放；用尽即结束本月行动。<br>进度<b>不会自动保存</b>：在己方城市选「城 → 记录」，或「☰ 系统 → 记录进度」存档（${g.freeSave ? '不耗命令书' : '消耗 1 张命令书'}）。`, g.factions[g.player].ruler);
+    }
+  }
   if (loaded) g.endTurn = false;
   try { if (resume) await resumeWar(resume); await G.run(g, io); } catch (e) { console.error(e); await message('错误', String(e.stack || e)); }
   await ending();
@@ -1918,24 +2073,25 @@ async function begin(state, loaded, resume = null, { keepSuspend = false, notice
 
 // Phone: the log box is put away (src/phone.css); each line shows as a toast instead, and the whole log is under ☰ 系统.
 const log = (html) => { const box = $('.logbox'); if (box) box.prepend(h('p', { html })); if (PHONE && !/^<small|^\s*$/.test(html)) toast(html, 2400); };
-const bookPips = () => h('span', { class: 'books' }, Array.from({ length: G.books(g, g.player) }, (_, i) => h('i', { class: i < G.books(g, g.player) - g.books ? 'used' : '' })));
+const bookPips = (pf = viewerOf()) => h('span', { class: 'books' }, Array.from({ length: G.books(g, pf) }, (_, i) => h('i', { class: i < G.books(g, pf) - g.books ? 'used' : '' })));
 
 function hud() {
   if (!g || document.body.dataset.screen !== 'strategy') return;
-  // Once the player's faction has fallen (its ruler cleared) there is no realm to show; ending() takes over.
-  if (g.factions[g.player].ruler == null) { clear(); root().append(sysButtons()); return; }
-  const pf = g.player, mine = G.citiesOf(g, pf);
+  const pf = viewerOf();
+  // Once all human factions have fallen there is no realm to show; ending() takes over.
+  if (!G.aliveHumans(g).length || g.factions[pf]?.ruler == null) { clear(); root().append(sysButtons()); return; }
+  const mine = G.citiesOf(g, pf);
   const sum = (k) => mine.reduce((a, c) => a + c[k], 0);
   const troops = mine.reduce((a, c) => a + G.troopsOf(g, c), 0);
-  const turnF = g.current;
+  const turnF = g.current, sBadge = seatBadge(pf);
   clear();
   root().append(
     sysButtons(),
     h('div', { class: 'panel topbar' },
       h('span', { class: 'date' }, `${g.year}年 ${g.month + 1}月`, h('span', { class: `season s${Math.floor(g.month / 3)}`, title: `${MONTH_NAMES[g.month]}　${WEATHER_OF(g.month)}` }, SEASON_OF(g.month), h('small', {}, WEATHER_OF(g.month)))),
       // the words sit in their own spans: a phone puts them away (src/phone.css), which it cannot do to bare text (D88)
-      h('span', { class: 'who turn' }, h('i', { class: 'dot', style: { background: colorOf(turnF ?? pf) } }), h('span', {}, turnF === pf ? `${name(g.factions[pf].ruler)}的回合` : turnF == null ? '准备中' : `${factionName(turnF)}军行动中`)),
-      turnF === pf ? h('span', { class: 'who' }, h('span', {}, '命令书'), bookPips(), h('b', {}, g.books)) : null,
+      h('span', { class: 'who turn' }, h('i', { class: 'dot', style: { background: colorOf(turnF ?? pf) } }), h('span', {}, turnF === pf ? `${sBadge ? `${sBadge}·` : ''}${name(g.factions[pf].ruler)}的回合` : turnF == null ? '准备中' : `${factionName(turnF)}军行动中`)),
+      turnF === pf ? h('span', { class: 'who' }, h('span', {}, '命令书'), bookPips(pf), h('b', {}, g.books)) : null,
       // two groups, one line on a wide screen (.resg is display: contents); a narrow phone puts 金 米 under 城 将 兵 (D88)
       h('span', { class: 'res' }, h('span', { class: 'resg' }, h('span', {}, '城 ', h('b', {}, mine.length)), h('span', {}, '将 ', h('b', {}, mine.reduce((a, c) => a + c.officers.length, 0))),
         h('span', { 'data-k': '兵' }, '兵 ', h('b', {}, troops))), h('span', { class: 'resg' }, h('span', { 'data-k': '金' }, '金 ', h('b', {}, sum('gold'))), h('span', { 'data-k': '米' }, '米 ', h('b', {}, sum('rice'))))),
@@ -1947,9 +2103,9 @@ function hud() {
     // button: his 势力范围 alone on the map (territoryOf); the log folds to its newest line, as last left (PREF.logFold).
     h('div', { class: 'rightcol' },
       h('div', { class: 'panel legend' }, ...g.factions.filter((f) => f.ruler != null).sort((a, b) => G.citiesOf(g, b.id).length - G.citiesOf(g, a.id).length).map((f) =>
-        h('button', { type: 'button', 'data-f': f.id, class: `lg ${f.id === g.player ? 'me' : ''} ${f.id === g.current ? 'now' : ''} ${strategy.territoryOnly === f.id ? 'only' : ''}`, 'aria-pressed': String(strategy.territoryOnly === f.id),
-          title: `${factionName(f.id)}：${G.citiesOf(g, f.id).length}城${f.id === g.current ? '（行动中）' : ''}　点击单独查看势力范围`, onclick: () => territoryOf(f.id) }, avatar(f.ruler), h('i', { style: { background: colorOf(f.id) } }),
-          h('span', {}, factionName(f.id)), h('b', {}, G.citiesOf(g, f.id).length), g.factions[g.player].alliance[f.id] ? h('em', {}, '盟') : null))),
+        h('button', { type: 'button', 'data-f': f.id, class: `lg ${f.id === pf ? 'me' : ''} ${f.id === g.current ? 'now' : ''} ${strategy.territoryOnly === f.id ? 'only' : ''}`, 'aria-pressed': String(strategy.territoryOnly === f.id),
+          title: `${factionName(f.id)}${seatBadge(f.id) ? `（${seatBadge(f.id)}）` : ''}：${G.citiesOf(g, f.id).length}城${f.id === g.current ? '（行动中）' : ''}　点击单独查看势力范围`, onclick: () => territoryOf(f.id) }, avatar(f.ruler), h('i', { style: { background: colorOf(f.id) } }),
+          h('span', {}, `${seatBadge(f.id) ? `${seatBadge(f.id)}·` : ''}${factionName(f.id)}`), h('b', {}, G.citiesOf(g, f.id).length), g.factions[pf].alliance[f.id] ? h('em', {}, '盟') : null))),
       h('div', { class: `logwrap ${logFolded ? 'folded' : ''}` },
         h('button', { type: 'button', class: 'logfold', 'aria-expanded': String(!logFolded), title: logFolded ? '展开消息记录' : '收起消息记录，只留最新一条', onclick: toggleLogFold }, logFolded ? '展开' : '收起'),
         h('div', { class: 'panel logbox' }, ...(hud.log || []).slice(-40).reverse().map((x) => h('p', { html: x }))))),
@@ -2013,7 +2169,7 @@ function addLog(x) { hud.log.push(x); if (hud.log.length > 80) hud.log.shift(); 
 // moves on by itself; it gives way at once if a dialog, another screen or someone else's turn comes up all the same, so
 // the 命令书 and the date are never out of sight while anything can happen. Clicks on the map pick nothing meanwhile.
 let scenic = null;
-const canScenic = () => !!g && mode === strategy && document.body.dataset.screen === 'strategy' && g.current === g.player && !!endPlayer && !commandOpen();
+const canScenic = () => !!g && mode === strategy && document.body.dataset.screen === 'strategy' && G.isHuman(g, g.current) && !!endPlayer && !commandOpen() && !$('.handoff-curtain');
 function setScenic(on) {
   if (on === !!scenic || (on && !canScenic())) return;
   document.body.classList.toggle('scenic', on);
@@ -2027,7 +2183,7 @@ function setScenic(on) {
     if (sel != null) strategy.select(sel);
   }
 }
-const scenicStillFits = () => document.body.dataset.screen === 'strategy' && mode === strategy && g?.current === g?.player && !blocking();
+const scenicStillFits = () => document.body.dataset.screen === 'strategy' && mode === strategy && G.isHuman(g, g?.current) && !blocking() && !$('.handoff-curtain');
 
 // 道路 overview (T15): every road lit and every city tag solid, until turned off again.
 function toggleRoads() {
@@ -2108,9 +2264,13 @@ function onCity(cid) {
 
 // 搜索 never reveals who is left to find; the city remembers only what the player's own searches turned up,
 // so an empty city is not searched again by mistake and a fruitful one is not forgotten.
-function noteSearch(cid, what) { (g.searched ||= {})[cid] = { at: g.year * 12 + g.month, what }; }
-function searchNote(cid) {
-  const s = g.searched?.[cid]; if (!s) return null;
+function noteSearch(cid, what, f = viewerOf()) {
+  const store = isMulti() ? ((g.searchedBy ||= {})[f] ||= {}) : (g.searched ||= {});
+  store[cid] = { at: g.year * 12 + g.month, what };
+}
+function searchNote(cid, f = viewerOf()) {
+  const s = isMulti() ? (g.searchedBy?.[f]?.[cid] ?? null) : g.searched?.[cid];
+  if (!s) return null;
   return h('p', { class: 'hint searchnote' }, `上次搜索　${Math.floor(s.at / 12)}年${(s.at % 12) + 1}月：${s.what}`);
 }
 
@@ -2171,7 +2331,7 @@ function talentNote(cid) {
     } else parts.push('已无人才可寻访');
   } else parts.push(!t.head ? '已无人才可寻访' : t.head.ready ? '城中似有<b>贤才</b>可寻访' : '眼下无人可寻访');
   if (t.head?.ready && t.full) parts.push('<span class="bad">城已满10人，寻不到人</span>');
-  else if (t.head?.ready && g.sangu) parts.push(`三顾 ${g.visits?.[t.head.id] || 0}/${G.SANGU_VISITS}`);
+  else if (t.head?.ready && g.sangu) parts.push(`三顾 ${G.visitsOf(g, viewerOf(), t.head.id)}/${G.SANGU_VISITS}`);
   if (t.ronin.length) parts.push(`附近在野 ${t.ronin.slice(0, 3).map(name).join('、')}${t.ronin.length > 3 ? ` 等${t.ronin.length}人` : ''}`);
   return h('p', { class: 'hint talentnote', title: '打开人物志，查看与此城有关的武将', ...pressable(() => roster({ city: cid })) },
     h('span', { class: 'k' }, '人才'), h('span', { class: 'parts' }, ...parts.map((x) => h('span', { html: x }))), h('span', { class: 'go' }, '人物志 ›'));
@@ -2186,7 +2346,7 @@ async function roster({ city = null } = {}) {
   const statusOf = (id) => g.officers[id].status;
   const placeOf = (id) => { const o = g.officers[id]; return o.status === G.SERVING ? G.officerCity(g, id)?.id ?? null : o.status === G.RONIN ? o.loc : null; };
   const debutCity = (id) => G.debutInfo(id).city ?? null;
-  const rank = (id) => { const st = statusOf(id), fc = G.factionOf(g, id); return st === G.SERVING ? (fc === g.player ? 0 : 1 + fc) - (G.isRuler(g, id) ? 0.5 : 0) : st === G.RONIN ? 10 : st === G.UNAPPEARED ? 20 : 30; };
+  const rank = (id) => { const st = statusOf(id), fc = G.factionOf(g, id), vf = viewerOf(); return st === G.SERVING ? (fc === vf ? 0 : 1 + fc) - (G.isRuler(g, id) ? 0.5 : 0) : st === G.RONIN ? 10 : st === G.UNAPPEARED ? 20 : 30; };
   const COLS = [
     ['武', (id) => g.officers[id].war], ['智', (id) => g.officers[id].int], ['德', (id) => g.officers[id].virtue],
     // 体 is the 体力上限, not this month's 体力 (真真@devblog, 2026-11-25): the list compares officers, the card shows the rest.
@@ -2248,11 +2408,24 @@ function cityStats(c) {
 }
 
 // What the player knows of a city: all of his own and of an empty one; of a rival's, what 侦察 found this month or the three before.
-const cityKnown = (cid) => { const c = g.cities[cid]; return c.faction === g.player || c.faction === NONE || (g.scouted?.[cid] ?? -1) >= g.year * 12 + g.month - 3; };
+const cityKnown = (cid, f = viewerOf()) => {
+  const c = g.cities[cid];
+  if (!c) return false;
+  if (c.faction === f || c.faction === NONE) return true;
+  if (isMulti() && g.rules?.preset === 'coop' && G.isHuman(g, c.faction)) return true;
+  const now = g.year * 12 + g.month;
+  const at = isMulti() ? (g.scoutedBy?.[f]?.[cid] ?? -1) : (g.scouted?.[cid] ?? -1);
+  return at >= now - 3;
+};
+const officerMasked = (id) => {
+  if (!strictFog() || g.officers[id]?.status !== G.SERVING) return false;
+  const c = G.officerCity(g, id);
+  return !!c && !cityKnown(c.id);
+};
 function cityPanel(cid) {
   if (cid !== tabCity) { tab = '城'; tabOpen = false; cmdFocus = null; tabCity = cid; } // the command menu's group, and its list closed (below)
-  const c = g.cities[cid], dc = D.cities[cid], own = c.faction === g.player, f = D.cities[cid].facilities;
-  const showDetail = cityKnown(cid);
+  const vf = viewerOf(), c = g.cities[cid], dc = D.cities[cid], own = c.faction === vf, f = D.cities[cid].facilities;
+  const showDetail = cityKnown(cid, vf);
   const ruler = c.faction !== NONE ? g.factions[c.faction].ruler : null;
   const details = [
     // A rival's numbers wait for 侦察, on the phone too: the map no longer gives his officer count (citytags.js tagHtml).
@@ -2261,7 +2434,7 @@ function cityPanel(cid) {
     // tooltip for comparing towns without opening it (阿拉神丁@qq, 2026-11-19: the panel's own 米价 line said it twice).
     h('div', { class: 'facs' }, ...[['weapons', '铁铺'], ['school', '书馆'], ['market', '市集'], ['hospital', '医馆']].filter(([k]) => f[k]).map(([k, t]) =>
       h('i', k === 'market' && (dc.rice_rate[0] || dc.rice_rate[1]) ? { title: `米价：100金买米${dc.rice_rate[1]}，卖100米得金${dc.rice_rate[0]}` } : {}, t))),
-    own ? searchNote(cid) : null,
+    own ? searchNote(cid, vf) : null,
     showDetail ? talentNote(cid) : null,
   ];
   const panel = h('div', { class: 'panel citypanel' },
@@ -2277,7 +2450,7 @@ function cityPanel(cid) {
     h('div', { class: 'roster' }, ...(showDetail ? c.officers : []).map((id, i) => officerRow(g, id, { extra: id === ruler ? '君主' : i === 0 ? '太守' : null, onclick: () => officerCard(id) }))),
   );
   root().append(panel);
-  if (own && g.current === g.player && !g.over) root().append(commandDock(cid));
+  if (own && g.current === vf && !g.over) root().append(commandDock(cid));
 }
 
 // Officer sheet: portrait, attribute meters (0–100), troops, gear.
@@ -2288,8 +2461,9 @@ const expText = (o) => o.level >= 8 ? `${Math.floor(o.exp / 50)}（满级）` : 
 // soldiers (written back to the record only when the battle ends) and `foot` is left out.
 function officerSheet(id, { live = null, foot = null } = {}) {
   const o = g.officers[id], d = D.officers[id], eq = D.equipment, f = live?.faction ?? G.factionOf(g, id), w = eq[o.weapon], a = eq[24 + o.armor];
+  const hide = !live && officerMasked(id);
   const hp = live?.hp ?? o.hp, soldiers = live?.soldiers ?? o.soldiers;
-  const meter = (k, v, max = 100, cls = '') => h('div', { class: `meter ${cls}` }, h('span', {}, k), h('div', { class: 'track' }, h('i', { style: { width: `${Math.max(0, Math.min(100, (100 * v) / max))}%` } })), h('b', {}, max === 100 ? v : `${v}/${max}`));
+  const meter = (k, v, max = 100, cls = '', secret = false) => h('div', { class: `meter ${secret ? '' : cls}` }, h('span', {}, k), h('div', { class: 'track' }, h('i', { style: { width: secret ? '0%' : `${Math.max(0, Math.min(100, (100 * v) / max))}%` } })), h('b', {}, secret ? '需侦察' : max === 100 ? v : `${v}/${max}`));
   return h('div', { class: 'ocard' },
     face(id),
     h('div', { class: 'ocard-info' },
@@ -2298,11 +2472,11 @@ function officerSheet(id, { live = null, foot = null } = {}) {
         live?.side ? h('span', { class: `tagc ocard-side ${live.mine ? 'me' : 'foe'}` }, `${live.mine ? '我军' : '敌军'} · ${live.side === 'a' ? '攻方' : '守方'}`) : null,
         o.status === G.SERVING ? h('span', { class: 'owner', style: { background: colorOf(f) } }, factionName(f)) : h('span', { class: 'owner' }, { [G.RONIN]: '在野', [G.UNAPPEARED]: '未登场', [G.DEAD]: '已故' }[o.status]),
         G.isRuler(g, id) ? h('span', { class: 'tagc' }, '君主') : null, h('span', { class: 'tagc' }, `${o.army}军`), h('span', { class: 'tagc' }, `等级 ${o.level}`)),
-      meter('体力', hp, G.maxHp(o, id), hp < G.maxHp(o, id) / 2 ? 'low' : ''), meter('武力', o.war, 100, 'war'), meter('智力', o.int, 100, 'int'), meter('人德', o.virtue, 100, 'vir'), meter('忠诚', o.loyalty, 100, o.loyalty < 60 ? 'low' : 'loy'),
+      meter('体力', hp, G.maxHp(o, id), hp < G.maxHp(o, id) / 2 ? 'low' : '', hide), meter('武力', o.war, 100, 'war'), meter('智力', o.int, 100, 'int'), meter('人德', o.virtue, 100, 'vir'), meter('忠诚', o.loyalty, 100, o.loyalty < 60 ? 'low' : 'loy', hide),
       h('div', { class: 'stats ocard-gear' },
-        h('div', {}, h('span', {}, '兵数'), h('b', {}, soldiers)), h('div', {}, h('span', {}, '经验'), h('b', {}, expText(o))),
-        h('div', {}, h('span', {}, '武器'), h('b', {}, w ? h('img', { class: 'eqi', src: equipIcon(o.weapon), alt: '' }) : null, `${w?.name ?? '—'}`, w ? h('small', {}, ` 攻${w.atk}`) : null)),
-        h('div', {}, h('span', {}, '防具'), h('b', {}, a ? h('img', { class: 'eqi', src: equipIcon(24 + o.armor), alt: '' }) : null, `${a?.name ?? '—'}`, a ? h('small', {}, ` 防${a.dfn}`) : null))),
+        h('div', {}, h('span', {}, '兵数'), h('b', {}, hide ? '需侦察' : soldiers)), h('div', {}, h('span', {}, '经验'), h('b', {}, hide ? '—' : expText(o))),
+        h('div', {}, h('span', {}, '武器'), h('b', {}, hide ? '—' : [w ? h('img', { class: 'eqi', src: equipIcon(o.weapon), alt: '' }) : null, `${w?.name ?? '—'}`, w ? h('small', {}, ` 攻${w.atk}`) : null])),
+        h('div', {}, h('span', {}, '防具'), h('b', {}, hide ? '—' : [a ? h('img', { class: 'eqi', src: equipIcon(24 + o.armor), alt: '' }) : null, `${a?.name ?? '—'}`, a ? h('small', {}, ` 防${a.dfn}`) : null]))),
       live ? null : h('p', { class: 'hint' }, `${d.year}年登场`, debutShown(id) ? `　·　${debutText(id)}` : '', o.status === G.UNAPPEARED && talentMode === 'all' ? `　·　${waitText(id)[0]}` : ''),
       foot));
 }
@@ -2363,14 +2537,14 @@ function markNoStudy() {
 }
 // Why a command cannot run here right now (null when it can), so the dock can grey it out up front.
 function blocked(cid, act) {
-  const c = g.cities[cid], f = D.cities[cid].facilities, [sell, buy] = D.cities[cid].rice_rate;
+  const vf = viewerOf(), c = g.cities[cid], f = D.cities[cid].facilities, [sell, buy] = D.cities[cid].rice_rate;
   const near = (pred) => G.roads(cid).some((n) => pred(g.cities[n]));
   if (!FREE.has(act) && g.books <= 0) return '命令书已用完';
   switch (act) {
-    case '调遣': return near((n) => (n.faction === g.player || n.faction === NONE) && n.officers.length < 10) ? null : '没有可调往的相邻城市';
-    case '出阵': return near((n) => n.faction !== g.player) ? null : '没有相邻的敌城或空城';
+    case '调遣': return near((n) => (n.faction === vf || n.faction === NONE) && n.officers.length < 10) ? null : '没有可调往的相邻城市';
+    case '出阵': return near((n) => n.faction !== vf) ? null : '没有相邻的敌城或空城';
     case '征兵': return G.conscriptMax(c) ? null : '金不足或预备兵已满';
-    case '运输': return near((n) => n.faction === g.player) ? null : '没有相邻的己方城市';
+    case '运输': return near((n) => n.faction === vf) ? null : '没有相邻的己方城市';
     case '买米': return f.market && buy ? null : '此城没有市集';
     case '卖米': return f.market && sell ? (c.rice ? null : '城中无米') : '此城没有市集';
     case '卖宝': return c.treasure ? null : '没有宝物';
@@ -2399,7 +2573,7 @@ function commandDock(cid) {
     want = a;
     const scene = vignettesOn() && sceneFor(a, a === '开发' ? devField : undefined), cv = h('canvas');
     if (!scene) return preview.classList.remove('on');
-    const text = a === '记录' ? recordText(g.year, g.month, name(g.factions[g.player].ruler)) : undefined;
+    const text = a === '记录' ? recordText(g.year, g.month, name(g.factions[viewerOf()].ruler)) : undefined;
     if ((await sceneFrame(scene, text ? 2.95 : 1.2, cv, text)) && want === a) { frame.replaceChildren(cv); preview.classList.add('on'); }
   };
   const hide = () => { want = null; preview.classList.remove('on'); };
@@ -2486,7 +2660,7 @@ let curAct = null;
 const DOING = { land: '开发土地', industry: '开发产业', pop: '开发人口' };
 const doing = (act, sub) => `${act === '开发' ? DOING[sub] ?? '开发' : act}……`;
 function cmdVignette(result, cid, sub, onShow, part, books = 1) {
-  const text = curAct === '记录' ? recordText(g.year, g.month, name(g.factions[g.player].ruler)) : null;
+  const text = curAct === '记录' ? recordText(g.year, g.month, name(g.factions[viewerOf()].ruler)) : null;
   return playVignette({ scene: sceneFor(curAct, sub), caption: doing(curAct, sub), result, audio, text, onShow, part, books, onBook: () => {
     for (const pip of [...$$('.topbar .books i:not(.used)')].slice(-books)) pip.classList.add('used', 'burn');
     const n = $('.topbar .books + b'); if (n) n.textContent = Math.max(0, g.books - books);
@@ -2615,19 +2789,23 @@ async function scoutCity(cid) {
 // faction with one or two cities opened with their tables, and one far down meant scrolling past them each time.
 let lastMark = null; // { city, id }
 function pickEnemyOfficer(act, from) {
+  const vf = viewerOf(), prev = isMulti() ? (lastMarkByFaction.get(vf) ?? null) : lastMark;
   const near = (cid) => (G.roads(from).includes(cid) ? 0 : 1);
-  const back = lastMark && g.cities[lastMark.city].faction !== g.player && g.cities[lastMark.city].faction !== NONE && g.cities[lastMark.city].officers.length ? lastMark : null;
+  const back = prev && g.cities[prev.city].faction !== vf && g.cities[prev.city].faction !== NONE && g.cities[prev.city].officers.length ? prev : null;
   return modal(`${act}：选择对象`, (close) => {
     const tree = h('div', { class: 'otree', onfocusin: e => { const city = e.target.closest('.tc'); strategy.highlight(city ? Number(city.dataset.city) : null); } });
     const fold = (e) => { if (e.target.open) for (const o of tree.querySelectorAll('.tc[open]')) if (o !== e.target) o.open = false; };
-    const pick = (cid) => (id) => { lastMark = { city: cid, id }; close(id); };
-    for (const f of g.factions.filter((x) => x.ruler != null && x.id !== g.player)) {
+    const pick = (cid) => (id) => { const m = { city: cid, id }; if (isMulti()) lastMarkByFaction.set(vf, m); else lastMark = m; close(id); };
+    for (const f of g.factions.filter((x) => x.ruler != null && x.id !== vf)) {
       const cities = G.citiesOf(g, f.id).filter((c) => c.officers.length).sort((a, b) => near(a.id) - near(b.id));
       if (!cities.length) continue;
-      const grp = h('details', { class: 'tf', open: true }, h('summary', { tabindex: 0 }, h('i', { class: 'dot', style: { background: colorOf(f.id) } }), factionName(f.id), h('small', {}, `${cities.length}城 ${cities.reduce((a, c) => a + c.officers.length, 0)}将`)));
-      for (const c of cities) grp.append(h('details', { class: 'tc', 'data-city': c.id, open: back?.city === c.id, ontoggle: fold, onmouseenter: () => strategy.highlight(c.id), onmouseleave: () => strategy.highlight(null) },
-        h('summary', { tabindex: 0 }, cityName(c.id), near(c.id) === 0 ? h('em', {}, '邻接') : null, h('small', {}, `${c.officers.length}将`)),
-        officerTable(g, c.officers, { onPick: pick(c.id), extra: (id) => [c.officers[0] === id ? '太守' : null, back?.id === id ? '上次' : null].filter(Boolean).join(' ') || null, disabled: (id) => (G.isRuler(g, id) ? '君主' : null) })));
+      const grp = h('details', { class: 'tf', open: true }, h('summary', { tabindex: 0 }, h('i', { class: 'dot', style: { background: colorOf(f.id) } }), factionName(f.id), h('small', {}, `${cities.length}城`)));
+      for (const c of cities) {
+        const known = !strictFog() || cityKnown(c.id, vf);
+        grp.append(h('details', { class: 'tc', 'data-city': c.id, open: back?.city === c.id, ontoggle: fold, onmouseenter: () => strategy.highlight(c.id), onmouseleave: () => strategy.highlight(null) },
+          h('summary', { tabindex: 0 }, cityName(c.id), near(c.id) === 0 ? h('em', {}, '邻接') : null, h('small', {}, known ? `${c.officers.length}将` : '未侦察')),
+          officerTable(g, c.officers, { onPick: pick(c.id), masked: known ? null : () => true, extra: (id) => [c.officers[0] === id ? '太守' : null, back?.id === id ? '上次' : null].filter(Boolean).join(' ') || null, disabled: (id) => (G.isRuler(g, id) ? '君主' : null) })));
+      }
       tree.append(grp);
     }
     const first = tree.querySelector('.tc[open] > summary') ?? [...tree.querySelectorAll('.tc')].find((t) => t.querySelector(':scope > summary em'))?.querySelector(':scope > summary') ?? tree.querySelector('.tc > summary');
@@ -2649,8 +2827,9 @@ const sure = (act, text) => confirmBox(act, `${text}（消耗一张命令书）`
 // errand again is one more press (devblog #70 希洛-唯). 任命 names a new 太守 each time and keeps no such memory.
 const lastWho = new Map();
 async function executor(c, title, ids = c.officers) {
-  const k = `${c.id}:${curAct}`, got = await pickOfficers(g, title, ids, { last: curAct === '任命' ? null : lastWho.get(k) });
-  if (got?.[0] != null) lastWho.set(k, got[0]);
+  const vf = viewerOf(), store = isMulti() ? (() => { if (!lastWhoByFaction.has(vf)) lastWhoByFaction.set(vf, new Map()); return lastWhoByFaction.get(vf); })() : lastWho;
+  const k = `${c.id}:${curAct}`, got = await pickOfficers(g, title, ids, { last: curAct === '任命' ? null : store.get(k) });
+  if (got?.[0] != null) store.set(k, got[0]);
   return got?.[0];
 }
 // The 是/否 before 开发 and 防灾, with how many times in a row to carry it out: each is a command of its own (its own cost and gain
@@ -2732,7 +2911,7 @@ function runTimes(n, cost, roll, run, sum) {
 let busy = false;
 // What a command changed, so the HUD can show it: city stats, the realm's totals, each officer.
 function snapshot(cid) {
-  const c = g.cities[cid], mine = G.citiesOf(g, g.player);
+  const c = g.cities[cid], mine = G.citiesOf(g, viewerOf());
   return {
     city: { 金: c.gold, 米: c.rice, 宝: c.treasure, 人口: c.pop * 100, 土地: c.land, 产业: c.industry, 统治: c.gov, 防灾: c.disaster, 预备兵: c.reserve },
     realm: { 金: mine.reduce((a, x) => a + x.gold, 0), 米: mine.reduce((a, x) => a + x.rice, 0), 兵: mine.reduce((a, x) => a + G.troopsOf(g, x), 0) },
@@ -2761,25 +2940,26 @@ function showDeltas(cid, before) {
     if (parts.length && row) { row.classList.add('flash', parts[0][1] > 0 ? 'up' : 'down'); row.querySelector('.nm')?.append(...parts.map(([k, d]) => h('i', { class: `delta ${d > 0 ? 'up' : 'down'}` }, `${k}${d > 0 ? '+' : ''}${d}`))); changed = true; }
   }
   if (after.books < before.books && !vignettesOn()) $$('.topbar .books i.used').slice(-(before.books - after.books)).forEach((p) => p.classList.add('burn'));
-  if (changed) strategy.pulse?.(cid, colorOf(g.player));
+  if (changed) strategy.pulse?.(cid, colorOf(viewerOf()));
 }
 // Only inside the player's open turn. The lock holds through the hand-off (the 命令书用尽 banner), so no
 // command (分兵 is free) can open while the turn is being passed to the AI. A command that ends the game
 // (the last city lost in our own war, or the thirtieth taken) releases the turn whatever books are left, so
 // run() reaches ending().
 async function runCommand(cid, act) {
-  if (busy || !endPlayer || g.over || g.current !== g.player) return;
+  const vf = viewerOf();
+  if (busy || !endPlayer || g.over || g.current !== vf || $('.handoff-curtain')) return;
   busy = true;
   try {
     const before = snapshot(cid);
     curAct = act;
     try { await command(cid, act); } finally { curAct = null; }
-    if (g.over || G.citiesOf(g, g.player).length === 30) { const f = endPlayer; endPlayer = null; f?.(); return; }
+    if (g.over || G.citiesOf(g, vf).length === g.cities.length) { const f = endPlayer; endPlayer = null; f?.(); return; }
     if (g.cities[cid]) showDeltas(cid, before);
     if (g.books <= 0 && endPlayer) {
       const f = endPlayer; endPlayer = null;
       document.body.classList.add('handoff'); // the dock and 结束本月行动 show they are closed
-      await sleep(900); await banner('命令书用尽　本月行动结束', colorOf(g.player)); f();
+      await sleep(900); await banner('命令书用尽　本月行动结束', colorOf(vf)); f();
     }
   } finally { busy = false; document.body.classList.remove('handoff'); }
 }
@@ -2808,7 +2988,7 @@ async function command(cid, act) {
     case '调遣': {
       // A city already at 10 does not glow (it took no one); the room left is in the officer picker's title, now that a mouse
       // player no longer sees the n/10 list (the keys, the pad and a phone still do; see pickOnMap).
-      const dests = near((n) => (n.faction === g.player || n.faction === NONE) && n.officers.length < 10);
+      const dests = near((n) => (n.faction === viewerOf() || n.faction === NONE) && n.officers.length < 10);
       if (!dests.length) return toast('<em>没有可调往的相邻城市</em>');
       const to = await pickCityMap('调遣到哪座城池？', dests, (n) => `${g.cities[n].officers.length}/10`, { list: false }); if (to == null) return;
       const room = 10 - g.cities[to].officers.length;
@@ -2902,8 +3082,12 @@ async function command(cid, act) {
     case '侦察': {
       if (!(await sure('侦察', '开始侦察，可连续查看各城。'))) return;
       await spend({ ok: true, msg: '开始侦察各城', quiet: true }, cid);
+      const vf = viewerOf();
       const look = (target) => {
-        if (g.cities[target].faction !== g.player && g.cities[target].faction !== NONE) { g.scouted ||= {}; g.scouted[target] = g.year * 12 + g.month; }
+        if (g.cities[target].faction !== vf && g.cities[target].faction !== NONE) {
+          const store = isMulti() ? ((g.scoutedBy ||= {})[vf] ||= {}) : (g.scouted ||= {});
+          store[target] = g.year * 12 + g.month;
+        }
         sel = target; strategy.select(target); hud();
       };
       const askEnd = () => confirmBox('结束侦察', '结束本次侦察？已消耗的命令书不会返还。');
@@ -2930,7 +3114,7 @@ async function command(cid, act) {
       return spend(G.appoint(g, cid, id), cid);
     }
     case '运输': {
-      const dests = near((n) => n.faction === g.player); if (!dests.length) return toast('<em>没有相邻的己方城市</em>');
+      const dests = near((n) => n.faction === viewerOf()); if (!dests.length) return toast('<em>没有相邻的己方城市</em>');
       const to = await pickCityMap('运往哪座城？', dests, undefined, { list: false }); if (to == null) return;
       const b = g.cities[to];
       const v = await sliders('运输', [{ key: 'gold', label: '金', min: 0, max: Math.min(c.gold, 9999 - b.gold), step: 10 }, { key: 'rice', label: '米', min: 0, max: Math.min(c.rice, 9999 - b.rice), step: 10 }, { key: 't', label: '宝', min: 0, max: Math.min(c.treasure, 99 - b.treasure) }], { validate: (x) => x.gold + x.rice + x.t > 0 }); if (!v) return;
@@ -2995,14 +3179,47 @@ async function command(cid, act) {
       return spend(B.studyRun(g, cid, run.ids, { until: run.until }), cid);
     }
     case '同盟': {
-      const facs = g.factions.filter((x) => x.ruler != null && x.id !== g.player).map((x) => x.id);
-      const ally = (x) => g.factions[g.player].alliance[x];
-      const target = await modal('同盟：选择势力', (close) => [h('div', { class: 'cities' }, ...facs.map((x) => h('button', { class: 'btn', onclick: () => close(x) }, h('i', { class: 'dot', style: { background: colorOf(x), display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', marginRight: '6px' } }), `${factionName(x)}（${G.citiesOf(g, x).length}城）${ally(x) ? ` 同盟中${ally(x)}月 · 可废除` : ' · 可结盟'}`)))]);
+      const vf = viewerOf();
+      const facs = g.factions.filter((x) => x.ruler != null && x.id !== vf).map((x) => x.id);
+      const ally = (x) => g.factions[vf].alliance[x];
+      const target = await modal('同盟：选择势力', (close) => [h('div', { class: 'cities' }, ...facs.map((x) => h('button', { class: 'btn', onclick: () => close(x) }, h('i', { class: 'dot', style: { background: colorOf(x), display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', marginRight: '6px' } }), `${factionName(x)}${seatBadge(x) ? `（${seatBadge(x)}）` : ''}（${G.citiesOf(g, x).length}城）${ally(x) ? ` 同盟中${ally(x)}月 · 可废除` : ' · 可结盟'}`)))]);
       if (target == null) return;
       // An ally: the original goes straight to the book's 是/否 (bank 28 $CD0A), no envoy.
       if (ally(target)) {
         if (!(await sure('废除同盟', `与${factionName(target)}的同盟还剩${ally(target)}个月。废除后即可进攻${factionName(target)}的城池。`))) return;
-        return spend(G.breakAlliance(g, g.player, target), cid);
+        const broken = G.breakAlliance(g, vf, target);
+        if (G.isHuman(g, target)) pushDigest(target, `<em>${factionName(vf)}单方面废除了与我军的同盟！</em>`);
+        return spend(broken, cid);
+      }
+      if (G.isHuman(g, target)) {
+        const asked = allyAskedTurn.get(vf) ?? new Set();
+        if (asked.has(target)) return toast(`<em>本月已向${factionName(target)}遣使议盟，请下月再议</em>`, 3500);
+        const id = await executor(c, '派谁出使结盟？'); if (id == null) return;
+        const v = await sliders('同盟礼金', [
+          { key: 'gold', label: '金', min: 0, max: c.gold, step: 10, value: Math.min(c.gold, 100) },
+          { key: 'rice', label: '米', min: 0, max: c.rice, step: 10, value: 0 },
+        ], { note: `向${factionName(target)}提议缔结 12 个月同盟（礼金米可为 0，对方同意后才会交付；消耗 1 张命令书）。`, ok: '遣使' });
+        if (!v) return;
+        const gift = [v.gold ? `金 ${v.gold}` : null, v.rice ? `米 ${v.rice}` : null].filter(Boolean).join('、') || '不附礼金';
+        if (!(await sure('同盟', `派${name(id)}出使${factionName(target)}（${gift}）。`))) return;
+        asked.add(target); allyAskedTurn.set(vf, asked);
+        await spend({ ok: true, msg: `遣${name(id)}出使${factionName(target)}议盟`, part: 'attempt' }, cid);
+        await handoffCurtain(target, `${factionName(vf)}遣使议盟`);
+        strategy.refresh(g); hud();
+        const yes = await confirmBox('同盟来使', `${factionName(vf)}遣${name(id)}来访，${v.gold || v.rice ? `奉上${gift}为礼，` : ''}请求缔结同盟（12个月）。是否接受？`);
+        await handoffCurtain(vf, `${factionName(target)}回复盟约`);
+        strategy.refresh(g); hud();
+        if (!yes) {
+          await message('同盟', `很遗憾，${factionName(target)}拒绝了同盟的请求。`, id, 'grief');
+          return;
+        }
+        c.gold -= v.gold; c.rice -= v.rice;
+        const dst = G.officerCity(g, g.factions[target].ruler);
+        if (dst) { dst.gold = Math.min(9999, dst.gold + v.gold); dst.rice = Math.min(9999, dst.rice + v.rice); }
+        g.factions[vf].alliance[target] = 12; g.factions[target].alliance[vf] = 12;
+        await playVignette({ scene: 'ally', caption: `与${factionName(target)}缔结同盟……`, audio, part: 'after' });
+        await spend({ ok: true, noBook: true, plain: true, msg: `与${factionName(target)}结成同盟（12个月）` }, cid, undefined, { title: '同盟', text: `可喜可贺，与${factionName(target)}的同盟已经成立。`, who: id, mood: 'joy' });
+        return;
       }
       const id = await executor(c, '派谁出使？（智力、人德越高越容易成功）'); if (id == null) return;
       if (!(await sure('同盟', `派${name(id)}出使${factionName(target)}。`))) return;
@@ -3019,10 +3236,16 @@ async function command(cid, act) {
     case '诱纳': case '离间': {
       const tid = await pickEnemyOfficer(act, cid); if (tid == null) return;
       const id = await executor(c, '派谁执行？'); if (id == null) return;
+      const targetCity = G.officerCity(g, tid), targetF = targetCity?.faction ?? NONE;
+      const maskLoyalty = strictFog() && targetCity != null && !cityKnown(targetCity.id);
       const deed = `派${name(id)}对${name(tid)}${act === '诱纳' ? '进行劝诱' : '散布流言'}`;
       const n = await confirmCount(act, g.books, (k) => (k === 1 ? `${deed}。（消耗一张命令书）`
-        : act === '诱纳' ? `${deed}，直到成功为止，最多 ${k} 次（每次一张命令书）。` : `${deed}，连续 ${k} 次（每次一张命令书）；忠诚降到0即停。`)); if (!n) return;
-      const res = act === '诱纳' ? B.lureRun(g, cid, id, tid, n) : B.sowRun(g, id, tid, n);
+        : act === '诱纳' ? `${deed}，直到成功为止，最多 ${k} 次（每次一张命令书）。` : `${deed}，连续 ${k} 次（每次一张命令书）${maskLoyalty ? '' : '；忠诚降到0即停'}。`)); if (!n) return;
+      const res = act === '诱纳' ? B.lureRun(g, cid, id, tid, n) : B.sowRun(g, id, tid, n, { maskLoyalty });
+      if (res.ok && !res.failed && G.isHuman(g, targetF) && targetF !== viewerOf()) {
+        if (act === '诱纳' && res.joined != null) pushDigest(targetF, `<em>${name(tid)}被${factionName(viewerOf())}诱纳，自${cityName(targetCity.id)}投奔敌军！</em>`);
+        else if (act === '离间') pushDigest(targetF, `<em>${factionName(viewerOf())}遣人散布流言，${name(tid)}忠诚下降了 ${res.gain}（现 ${g.officers[tid].loyalty}）！</em>`);
+      }
       // The one sent reports: failed, 忧; 离间 took, 喜 (bank 28 $D0C5 / $D0BD).
       await spend(res, cid, undefined, !res.ok || res.joined != null ? null
         : res.failed ? { title: act, text: n > 1 ? `抱歉，${res.msg}。` : '抱歉，策略失败了。', who: id, mood: 'grief' }
@@ -3068,14 +3291,14 @@ function troopsDialog(cid) {
 }
 
 async function expedition(cid) {
-  const c = g.cities[cid];
-  const targets = G.roads(cid).filter((n) => g.cities[n].faction !== g.player);
+  const vf = viewerOf(), c = g.cities[cid];
+  const targets = G.roads(cid).filter((n) => g.cities[n].faction !== vf);
   if (!targets.length) return toast('<em>没有相邻的敌城或空城</em>');
   // the owner alone: a rival's officer count is for 侦察 to find out (citytags.js tagHtml)
   const to = await pickCityMap('进攻哪座城？', targets, (n) => (g.cities[n].faction === NONE ? '空城' : factionName(g.cities[n].faction)), { list: false });
   if (to == null) return;
   const t = g.cities[to];
-  if (t.faction !== NONE && g.factions[g.player].alliance[t.faction] > 0) return toast('<em>与该势力有同盟</em>　可在「谋 → 同盟」中废除', 4000);
+  if (t.faction !== NONE && g.factions[vf].alliance[t.faction] > 0) return toast('<em>与该势力有同盟</em>　可在「谋 → 同盟」中废除', 4000);
   const ids = await pickOfficers(g, `出阵${cityName(to)}：选择武将（最多10人）`, c.officers, { max: Math.min(10, c.officers.length),
     summary: (sel) => { const troops = (ids) => ids.reduce((a, id) => a + g.officers[id].soldiers, 0), stay = c.officers.filter((id) => !sel.includes(id));
       return `出阵兵力 <b>${troops(sel)}</b>　留守 ${stay.length ? `${stay.length}将 ${troops(stay)}兵` : '<em>无（空城）</em>'}`; } });
@@ -3102,7 +3325,7 @@ async function expedition(cid) {
   if (t.faction === NONE && !t.officers.length) {
     occupyEmpty(g, { from: cid, to, ids, gold: v.gold, rice: v.rice });
     strategy.refresh(g); sel = to; strategy.select(to);
-    await banner(`占领${cityName(to)}`, colorOf(g.player));
+    await banner(`占领${cityName(to)}`, colorOf(vf));
     addLog(`<strong>无血占领${cityName(to)}</strong>`);
     hud();
     return;
@@ -3110,7 +3333,7 @@ async function expedition(cid) {
   // The original shows the commander's angry face as the army marches (expression selector 2).
   await message('出阵', `${name(cmd)}率${ids.length}将，向${cityName(to)}进军！`, cmd, 'angry');
   const w = setupWar(g, { from: cid, to, ids, commander: cmd, gold: v.gold, rice: v.rice });
-  await fieldWar(w, 'att');
+  await fieldWar(w, G.isHuman(g, w.defender) ? 'both' : 'att');
 }
 
 // ---------- Field war ----------
@@ -3180,10 +3403,12 @@ async function suspendWar() {
 // player's returns to the player's turn (G.run), as runCommand would; an AI attack finishes that AI's turn (ai.js aiDomestic)
 // and the month goes on from the next faction.
 async function resumeWar(rec) {
+  const actF = rec.side === 'def' ? rec.war.defender : rec.war.attacker;
+  setViewer(actF);
   await fieldWar(rec.war, rec.side, { field: rec.field, start: rec.start, after: rec.after, yaw: rec.yaw });
-  if (g.over || G.citiesOf(g, g.player).length === 30) return;
+  if (g.over || G.aliveHumans(g).some((f) => G.citiesOf(g, f).length === g.cities.length)) return;
   if (rec.after.kind === 'def') { aiDomestic(g, rec.after.faction, rec.after.pts); g.books = 0; strategy.refresh(g); hud(); }
-  else if (g.books <= 0) await banner('命令书用尽　本月行动结束', colorOf(g.player));
+  else if (g.books <= 0) await banner('命令书用尽　本月行动结束', colorOf(viewerOf()));
 }
 // Before a new game or a record replaces it: a suspended war is given up only when the player says so.
 async function leaveSuspend() {
@@ -3201,7 +3426,8 @@ async function leaveSuspend() {
 const WHY = { castle: '攻占了城池', commander: '总大将失去了战斗能力', retreat: '总大将撤退', timeout: '战事持续30日未分胜负', rice: '军粮耗尽' };
 // opts.after: what follows once the war is settled, kept for 中断 (suspendWar). opts.field / opts.start: a suspended war
 // taken up again (resumeWar), its field and the soldiers each general opened it with (the result's ledger).
-async function fieldWar(w, humanSide, { after = { kind: humanSide === 'att' ? 'att' : 'def', faction: w.attacker, pts: 0 }, field: snap = null, start: start0 = null, yaw = null } = {}) {
+async function fieldWar(w, humanSide, { after = { kind: humanSide === 'def' ? 'def' : 'att', faction: w.attacker, pts: 0 }, field: snap = null, start: start0 = null, yaw = null } = {}) {
+  const callerViewer = viewerOf();
   await fade(true);
   document.body.dataset.screen = 'war'; clear();
   const start = start0 ?? Object.fromEntries([...w.att.ids, ...w.def.ids].map((id) => [id, g.officers[id].soldiers]));
@@ -3212,9 +3438,17 @@ async function fieldWar(w, humanSide, { after = { kind: humanSide === 'att' ? 'a
   await loadOfficerMarch(field.units.map((u) => u.id));
   await loadWarGround(g.month, w.city).catch((e) => console.warn('war ground', e)); // painted materials (src/warplate.js)
   warFlat = nextWarFlat();
-  war = createWarView({ T, audio, ui, sprites, flat: warFlat, yaw, onSkirmish: (a, d, res, terrain) => cutIn(field, a, d, res, terrain) }, field);
+  war = createWarView({
+    T, audio, ui, sprites, flat: warFlat, yaw,
+    onSkirmish: (a, d, res, terrain) => cutIn(field, a, d, res, terrain),
+    onTurnHandoff: humanSide === 'both' ? async (side, phase) => {
+      const f = field.faction(side);
+      const label = phase === 'deploy' ? `${cityName(w.city)}之战 · ${side === 'def' ? '守方' : '攻方'}布阵` : `${cityName(w.city)}之战 · 第${field.day}日 ${side === 'att' ? '攻方' : '守方'}行动`;
+      await handoffCurtain(f, label);
+    } : null,
+  }, field);
   warNav?.dispose(); warNav = war.flat ? null : createWarNav(war, document.body); // on <body>: a HUD redraw clears #ui
-  warRoster?.dispose(); warRoster = createWarRoster(war, document.body, { blocking: () => blocking() || dialogOpen() });
+  warRoster?.dispose(); warRoster = createWarRoster(war, document.body, { blocking: () => blocking() || dialogOpen() || !!$('.handoff-curtain') });
   await prewarm(war); // under the fade
   terrainPinned = false; terrainView(); // each battle opens with its generals shown
   // The 威胁 pin as the player left it (src/prefs.js), on the 3D map, where its button is: the flat map has only R held (and a
@@ -3232,30 +3466,57 @@ async function fieldWar(w, humanSide, { after = { kind: humanSide === 'att' ? 'a
   warCtx = null; // settled from here on: nothing left to break off
   const res = field.result();
   const before = { att: [...w.att.ids], def: [...w.def.ids] };
-  res.placement = await settleMenu(w, res, humanSide); res.placementSide = humanSide;
+  const winSide = over.loser === 'att' ? 'def' : 'att', loseSide = over.loser;
+  if (humanSide === 'both') {
+    res.placements = {};
+    const claimedNeutrals = new Set();
+    if (winnerQueue(res).length > 10) {
+      await handoffCurtain(field.faction(winSide), `${cityName(w.city)}之战 · 胜方战后安置`);
+      const wm = await settleMenu(w, res, winSide);
+      if (wm) {
+        res.placements[winSide] = wm;
+        for (const c of Object.values(wm)) if (c !== 'ronin' && g.cities[c]?.faction === NONE) claimedNeutrals.add(c);
+      }
+    }
+    const loseOpts = retreatOptions(g, w, field.faction(loseSide)).filter((c) => !claimedNeutrals.has(c));
+    if (loserQueue(res).length && loseOpts.length) {
+      await handoffCurtain(field.faction(loseSide), `${cityName(w.city)}之战 · 败方撤退安置`);
+      const lm = await settleMenu(w, res, loseSide, claimedNeutrals);
+      if (lm) res.placements[loseSide] = lm;
+    }
+  } else {
+    res.placement = await settleMenu(w, res, humanSide); res.placementSide = humanSide;
+  }
   const out = resolveWar(g, w, res);
-  const win = (over.loser === 'att' ? 'def' : 'att') === humanSide;
+  const pvp = humanSide === 'both';
+  const win = pvp ? true : winSide === humanSide;
   if (win) audio.sfx('sfx-victory');
   audio.playBgm('bgm-result');
-  const ledger = (side) => h('div', { class: `ledger ${side === humanSide ? 'me' : 'foe'}` },
-    h('h4', {}, h('i', { class: 'dot', style: { background: colorOf(side === 'att' ? w.attacker : w.defender) } }), `${factionName(side === 'att' ? w.attacker : w.defender)}军`, h('small', {}, side === humanSide ? '我军' : '敌军')),
+  const firstSide = pvp ? winSide : humanSide, secondSide = firstSide === 'att' ? 'def' : 'att';
+  const ledger = (side) => h('div', { class: `ledger ${side === firstSide ? 'me' : 'foe'}` },
+    h('h4', {}, h('i', { class: 'dot', style: { background: colorOf(side === 'att' ? w.attacker : w.defender) } }), `${factionName(side === 'att' ? w.attacker : w.defender)}军`, h('small', {}, pvp ? (side === winSide ? '胜方' : '败方') : side === humanSide ? '我军' : '敌军')),
     ...before[side].map((id) => { const [t, cls, dead] = warFate(g, w, res, id), now = dead ? 0 : g.officers[id].soldiers, lost = start[id] - now;
       return h('div', { class: 'lrow' }, avatar(id, side === over.loser ? 'grief' : 'joy'), h('span', { class: 'nm' }, `${id === before[side][0] ? '★' : ''}${name(id)}`),
         h('span', { class: 'tr' }, `${start[id]} → ${now}`, lost > 0 ? h('em', {}, ` −${lost}`) : null), h('span', { class: `fate ${cls}` }, t)); }));
   await modal('', (close) => [
-    h('div', { class: `result ${win ? 'win' : 'lose'}` }, h('h2', {}, win ? '胜　利' : '败　北'), h('p', {}, `${cityName(w.city)}之战　第${field.day}日　${WHY[over.why]}`),
+    h('div', { class: `result ${win ? 'win' : 'lose'}` }, h('h2', {}, pvp ? `${factionName(field.faction(winSide))}军胜利` : win ? '胜　利' : '败　北'), h('p', {}, `${cityName(w.city)}之战　第${field.day}日　${WHY[over.why]}`),
       h('p', { class: 'result-owner' }, `${cityName(w.city)}归${factionName(g.cities[w.city].faction)}`)),
-    h('div', { class: 'ledgers' }, ledger(humanSide), ledger(humanSide === 'att' ? 'def' : 'att')),
+    h('div', { class: 'ledgers' }, ledger(firstSide), ledger(secondSide)),
     h('div', { class: 'foot' }, h('button', { class: 'btn primary', onclick: () => close(true) }, '返回大地图'))], { wide: true, label: win ? '胜利' : '败北' });
   await fade(true);
+  if (G.isHuman(g, callerViewer) && g.factions[callerViewer]?.ruler != null) setViewer(callerViewer);
   warNav?.dispose(); warNav = null; warRoster?.dispose(); warRoster = null; war?.dispose?.(); war = null; document.body.dataset.screen = 'strategy'; setMode(strategy);
   strategy.refresh(g); sel = w.city; strategy.select(w.city); strategy.focusCity(w.city); audio.playBgm('bgm-strategy'); hud();
   // No save until the faction check: res.adrift lives only here, and a record taken in between (the phone's autosave
   // on hide, during this fade) would come back with the 下野 ruler still heading his house, for a later check to kill.
   const held = busy; busy = true;
   try { await fade(false); await G.checkFactions(g, io, res.adrift); } finally { busy = held; }
+  if (!g.over && G.isHuman(g, g.current) && g.factions[g.current]?.ruler != null && viewerOf() !== g.current) setViewer(g.current);
+  if (humanSide === 'both' && !g.over && G.isHuman(g, g.current) && g.factions[g.current]?.ruler != null && g.books > 0) {
+    await handoffCurtain(g.current, `${cityName(w.city)}之战结束 · 继续本月战略`);
+  }
   strategy.refresh(g); hud();
-  addLog(`${cityName(w.city)}之战：${win ? '<strong>我军胜利</strong>' : '<em>我军败北</em>'}`);
+  addLog(pvp ? `${cityName(w.city)}之战：<strong>${factionName(field.faction(winSide))}军胜利</strong>` : `${cityName(w.city)}之战：${win ? '<strong>我军胜利</strong>' : '<em>我军败北</em>'}`);
   void out;
 }
 
@@ -3263,9 +3524,11 @@ async function fieldWar(w, humanSide, { after = { kind: humanSide === 'att' ? 'a
 // neighbouring own / ownerless cities or 下野 (never the ruler). A human winner gets the same menu only when
 // survivors and prisoners outnumber the battle city's 10 places (`$D2E1`: up to 10 go in directly), with
 // the battle city first. With nowhere to go there is no menu: the ruler is lost and the rest scatter (`$CDB8`).
-async function settleMenu(w, res, side) {
+async function settleMenu(w, res, side, excludeCities = null) {
   const lost = res.loser === side, f = side === 'att' ? w.attacker : w.defender, queue = lost ? loserQueue(res) : winnerQueue(res);
-  const opts = lost ? retreatOptions(g, w, f) : [w.city, ...retreatOptions(g, w, f)];
+  const heldSet = new Set(side === 'att' ? res.captured.byAtt : res.captured.byDef);
+  const rawOpts = retreatOptions(g, w, f).filter((c) => !excludeCities?.has(c));
+  const opts = lost ? rawOpts : [w.city, ...rawOpts];
   if (!queue.length || !opts.length || (!lost && queue.length <= 10)) return null;
   const base = Object.fromEntries(opts.map((n) => [n, (n === w.city ? 0 : g.cities[n].officers.length) + res.retreated.filter((x) => x.city === n).length]));
   if (!opts.some((n) => base[n] < 10)) return null; // every road leads to a full city: the no-retreat rule applies
@@ -3286,7 +3549,7 @@ async function settleMenu(w, res, side) {
       ok.disabled = bare || opts.some((c) => n[c] > 10);
     };
     const rows = queue.map((id) => h('div', { class: 'lrow settle' }, avatar(id, lost ? 'grief' : 'joy'),
-      h('span', { class: 'nm' }, name(id), G.isRuler(g, id) ? h('em', {}, '君主') : null), h('span', { class: 'tr' }, `兵 ${g.officers[id].soldiers}`),
+      h('span', { class: 'nm' }, name(id), G.isRuler(g, id) ? h('em', {}, '君主') : heldSet.has(id) ? h('em', {}, '俘') : null), h('span', { class: 'tr' }, `兵 ${g.officers[id].soldiers}`),
       h('select', { 'aria-label': `${name(id)}的去向`, onchange: (e) => { pick[id] = e.target.value === 'ronin' ? 'ronin' : Number(e.target.value); draw(); } },
         ...opts.map((c) => h('option', { value: c, selected: pick[id] === c }, `${verb(c)}${g.cities[c].faction === NONE && c !== w.city ? '（空城）' : ''}`)),
         G.isRuler(g, id) ? null : h('option', { value: 'ronin', selected: pick[id] === 'ronin' }, '下野'))));
@@ -3318,7 +3581,7 @@ function equipShop(id, stock, { gold, purse, block, title = '铁铺' }) {
 // A three-quarter arc with its arrowhead, turning left (-1) or right (1): the font's ⟲ ⟳ fall back to a glyph too small to read.
 const TURN_ICON = (dir) => `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" style="display:block${dir > 0 ? ';transform:scaleX(-1)' : ''}"><path d="M5.5 9.5A7.5 7.5 0 1 1 6 16.8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M3 4.5 5.5 10l5.6-1.9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 function warUi(field) {
-  const human = field.human;
+  const mySide = () => war?.activeSide ?? (field.human === 'both' ? field.turn : field.human);
   return {
     log: (x) => { const box = $('.logbox'); if (box) box.prepend(h('p', { html: x })); if (PHONE) toast(x, 2400); },
     warHud(s) {
@@ -3365,6 +3628,7 @@ function warUi(field) {
       $('.unitpanel:not(.compare)')?.remove(); $('.unitacts')?.remove();
       if (!info) { panelKey = null; $('.actpanel')?.remove(); return cardBoxTidy(); }
       const { u, o, mine, village, canRetreat, canUndoHim, strategies, recast, deploying, busy, flash, asking, targets, stage, confirm, canAttack } = info;
+      const human = mySide();
       const ours = mine && field.turn === human && !deploying;
       // His commands stand in his card, the same place whoever he is and wherever he stands, flat or 3D (D32: they used to stand
       // beside him and dock into the card when no spot was clear). While the field plays a move, attack or 计略 out they stay in
@@ -3390,7 +3654,7 @@ function warUi(field) {
         // 米店 buys and sells, as the original's field shop does (bank9 $C0BB states 1 and 2; D30, 2026-11-10). Each asks for the
         // amount with the city's rate and what the side holds; a trade that cannot be made is greyed with the reason.
         ...(village === '米店' ? (() => {
-          const ch = field.chest(human), [sell, buy] = D.cities[field.war.city].rice_rate;
+          const ch = field.chest(mySide()), [sell, buy] = D.cities[field.war.city].rice_rate;
           const canBuy = Math.min(Math.floor((ch.gold * buy) / 100), 9999 - ch.rice), noSell = !ch.rice ? '军粮已尽' : ch.gold >= 9999 ? '军资金已满' : '';
           return [
             h('button', { class: 'btn', disabled: !!busy || canBuy < 1, title: canBuy < 1 ? (ch.rice >= 9999 ? '军粮已满' : '军资金不足') : `100金可买米 ${buy}`, onclick: async () => {
@@ -3469,7 +3733,7 @@ const panelWidth = () => (innerWidth <= 1200 ? 252 : 288);
 function actPanel(info, was) {
   const { u, stage, strategies, targets, confirm, busy, attacks, strike } = info;
   if (!['strats', 'targets', 'confirm', 'attacks', 'strike'].includes(stage) || !war) { $('.actpanel')?.remove(); panelKey = null; return; }
-  const f = war.field, pool = f.pool[f.human], S = confirm ?? targets, fighting = stage === 'attacks' || stage === 'strike';
+  const f = war.field, pool = f.pool[war.activeSide ?? (f.human === 'both' ? f.turn : f.human)], S = confirm ?? targets, fighting = stage === 'attacks' || stage === 'strike';
   const key = `${u.id}:${stage}:${S?.id ?? ''}:${(confirm?.t ?? strike?.t)?.id ?? ''}`, fresh = key !== panelKey; panelKey = key;
   // ↑ ↓ walk the rows (Tab still works); a held arrow keeps walking, but never picks.
   const walk = (e) => {
@@ -3768,7 +4032,7 @@ async function retreatOnMap(field, u, cids) {
 async function cutIn(field, a, d, res, terrain) {
   const human = field.human, battle = res.pending;
   if (!battle) return;
-  const look = (u) => (u.side === human || (!human && u.side === 'att') ? 'attacker' : 'defender');
+  const look = (u) => (human === 'both' ? (u.side === 'att' ? 'attacker' : 'defender') : u.side === human || (!human && u.side === 'att') ? 'attacker' : 'defender');
   const looks = { a: look(a), d: look(d) }, hs = battle.human;
   const troopLooks = { a: G.officerTroops(a.id, field.faction(a.side)), d: G.officerTroops(d.id, field.faction(d.side)) }; // a pack's 战象, 足轻 …
   const cine = $('#cine');
@@ -3791,7 +4055,7 @@ async function cutIn(field, a, d, res, terrain) {
     const back = mode; setMode(tview);
     // The cut-in's bars stay up while the field just laid compiles its shaders (prewarm).
     const shown = async () => { await prewarm(tview); cine.hidden = true; };
-    await runTactical({ battle, hs, looks, troopLooks, view: tview, duel: duelStage(), audio, face, name, D, banner, message, profiles: (list) => battleProfiles(list, { [a.id]: field.faction(a.side), [d.id]: field.faction(d.side) }), warm: shown });
+    await runTactical({ battle, hs, looks, troopLooks, view: tview, duel: duelStage(), audio, face, name, D, banner, message, profiles: (list) => battleProfiles(list, { [a.id]: field.faction(a.side), [d.id]: field.faction(d.side) }), warm: shown, pad, seats: g?.seats, factions: { a: field.faction(a.side), d: field.faction(d.side) }, handoff: human === 'both' ? handoffCurtain : null });
     res.settle();
     cine.hidden = false; cine.className = 'enter'; cineFlash();
     restore(); setMode(back); await sleep(300); cine.hidden = true; document.body.classList.remove('cine'); audio.playBgm('bgm-battle'); music = false;
@@ -3820,7 +4084,25 @@ function cineFlash() { const f = $('#cine .flash'); if (!f) return; f.classList.
 // What the player sees of each rules event. AI events are timed to the original's windows (src/pace.js).
 let aiShown = 0; // ms the current AI turn spent showing its events (io.aiTurn holds only the rest)
 async function showEvent(e) {
-  const P = g.player;
+  const P = viewerOf();
+  if (isMulti()) {
+    for (const hf of G.aliveHumans(g)) {
+      if (hf === lastConfirmedViewer) continue;
+      if (e.type === 'income') {
+        const sub = e.list.filter(([cid]) => g.cities[cid]?.faction === hf);
+        if (sub.length) pushDigest(hf, `${e.kind === 'gold' ? '四月税金' : '十月收米'}：共得${e.kind === 'gold' ? '金' : '米'} <b>${sub.reduce((s, [, v]) => s + v, 0)}</b>`);
+      } else if (e.type === 'riot') {
+        const sub = e.list.filter(([cid]) => g.cities[cid]?.faction === hf);
+        if (sub.length) pushDigest(hf, `<em>${sub.map(([cid]) => cityName(cid)).join('、')}发生暴乱，城市受损！</em>`);
+      } else if (e.type === 'disaster') {
+        const sub = e.list.filter(([cid]) => g.cities[cid]?.faction === hf);
+        if (sub.length) pushDigest(hf, `<em>${sub.map(([cid]) => cityName(cid)).join('、')}遭受${e.kind === 'drought' ? '旱灾' : '洪水'}！</em>`);
+      } else if (e.type === 'join' && e.faction === hf) pushDigest(hf, `<strong>${name(e.id)}</strong>前来投奔，加入我军。`);
+      else if (e.type === 'death' && e.faction === hf) pushDigest(hf, `<em>${e.list.map(name).join('、')}因病去世。</em>`);
+      else if (e.type === 'aiIncite' && e.target === hf) pushDigest(hf, `<em>${factionName(e.faction)}的${name(e.actor)}散布流言，${name(e.id)}忠诚 −${e.loss}！</em>`);
+      else if (e.type === 'aiLure' && e.from === hf) pushDigest(hf, `<em>我军的${name(e.id)}被${factionName(e.faction)}诱纳投敌！</em>`);
+    }
+  }
   switch (e.type) {
     case 'income': {
       const mine = e.list.filter(([cid]) => mineCity(cid)), total = mine.reduce((a, [, v]) => a + v, 0);
@@ -3918,8 +4200,16 @@ async function showEvent(e) {
       }
       break;
     }
-    case 'aiIncite': addLog(`${factionName(e.faction)}离间我军${name(e.id)}`); await message('离间', `${factionName(e.faction)}的${name(e.actor)}散布流言，${name(e.id)}的忠诚下降了 ${e.loss}。`, e.reporter, 'grief'); break;
-    case 'aiLure': addLog(`${name(e.id)}被${factionName(e.faction)}诱纳`); if (e.from === P) await message('诱纳', `我军的${name(e.id)}被${factionName(e.faction)}诱纳，投奔${cityName(e.city)}而去。`, e.reporter, 'grief'); break;
+    case 'aiIncite': {
+      addLog(`${factionName(e.faction)}离间${factionName(e.target ?? P)}军${name(e.id)}`);
+      if (!isMulti() || (e.target ?? P) === lastConfirmedViewer) await message('离间', `${factionName(e.faction)}的${name(e.actor)}散布流言，${name(e.id)}的忠诚下降了 ${e.loss}。`, e.reporter, 'grief');
+      break;
+    }
+    case 'aiLure': {
+      addLog(`${name(e.id)}被${factionName(e.faction)}诱纳`);
+      if (e.from === P && (!isMulti() || e.from === lastConfirmedViewer)) await message('诱纳', `我军的${name(e.id)}被${factionName(e.faction)}诱纳，投奔${cityName(e.city)}而去。`, e.reporter, 'grief');
+      break;
+    }
     case 'aiAlliance': addLog(`${factionName(e.faction)}与${factionName(e.target)}结盟`); break;
     case 'talent': case 'gameover': case 'unify': break;
   }
@@ -3927,7 +4217,7 @@ async function showEvent(e) {
 
 
 // ---------- io bridge for the rules core ----------
-const mineCity = (cid) => g.cities[cid]?.faction === g.player;
+const mineCity = (cid) => g.cities[cid]?.faction === viewerOf();
 const io = {
   async event(e) {
     // the 战略中 plaque steps aside while an event has the screen (it sits where the message box opens)
@@ -3952,6 +4242,7 @@ const io = {
   async war(w, budget) {
     // the war screen takes over; no 战略中 hold after it. Every plaque goes: the last faction's may still be fading out.
     $$('.aiturn').forEach((p) => p.remove()); aiShown = Infinity;
+    await handoffCurtain(w.defender, `紧急军情：${factionName(w.attacker)}军来犯${cityName(w.city)}！`);
     strategy.refresh(g); strategy.select(w.city); strategy.focusCity(w.city);
     audio.cue('cue-sortie'); // the original plays 出阵's phrase for an AI attack on the player too
     // The struck city's governor brings the news, as the 旱灾 / 洪水 and 暴乱 windows have it (已试玩中@devblog #592:
@@ -3960,30 +4251,47 @@ const io = {
     await message('敌军来袭', `大事不好！${factionName(w.attacker)}军${w.att.ids.length}将由${name(w.att.ids[0])}统率，合计兵力 ${troops}，自${cityName(w.from)}来攻${cityName(w.city)}！${gov != null ? `<br>${name(gov)}率军守城。` : ''}`, gov, 'angry');
     await fieldWar(w, 'def', { after: { kind: 'def', faction: budget?.faction ?? w.attacker, pts: budget?.pts ?? 0 } });
   },
-  async allianceOffer(f, kind, amount) {
+  async allianceOffer(f, kind, amount, target = viewerOf()) {
+    await handoffCurtain(target, `${factionName(f)}遣使议盟`);
+    strategy.refresh(g); hud();
     const yes = await confirmBox('同盟使者', `${factionName(f)}遣使来访，愿以${kind === 'gold' ? '金' : '米'} ${amount}为礼，结为同盟（10个月）。是否接受？`);
-    if (yes) await message('同盟', `与${factionName(f)}结成了同盟。`, g.factions[g.player].ruler, 'joy'); // 喜 (bank 28 $D2BA)
+    if (yes) await message('同盟', `与${factionName(f)}结成了同盟。`, g.factions[target].ruler, 'joy'); // 喜 (bank 28 $D2BA)
     return yes;
   },
   async afterWar() { await G.checkFactions(g, io); strategy.refresh(g); },
   async chooseHeir(f, cands, why) {
+    await handoffCurtain(f, `${factionName(f)} · 推举继承者`);
+    strategy.refresh(g); hud();
     if (why === 'captured') await message('君主被俘', '君主被敌军俘获了。请从部下中选出继承者。');
     else await message('君主驾崩', '君主去世了。请从部下中选出继承者。');
     let id = null;
     while (id == null) id = (await pickOfficers(g, '选择继承者', cands, { forced: true }))?.[0];
     return id;
   },
-  playerTurn() {
+  playerTurn(f = g.current) {
     return new Promise(async (res) => {
+      allyAskedTurn.delete(f);
+      await handoffCurtain(f, `${g.year}年${g.month + 1}月 · 战略回合（命令书 ${g.books}）`);
+      setViewer(f);
       // The view as the player left it goes with the turn: the AI turns' events take it to their cities and zoom out.
-      endPlayer = () => { playerPose = strategy.pose(); res(); };
+      endPlayer = () => {
+        const pose = strategy.pose();
+        if (isMulti()) { poseByFaction.set(f, pose); if (sel != null) selByFaction.set(f, sel); }
+        else playerPose = pose;
+        res();
+      };
       tabOpen = false; cmdFocus = null; // a new month starts with the command list closed
       // Back over the city the player was working in (else the ruler's) at their own zoom and turn of the map, under the
       // turn banner: the AI turn had left the view on its last event (晚风和远方丶@bilibili, 2026-11-08). C still resets it all.
-      sel = sel != null && mineCity(sel) ? sel : g.factions[g.player].city; strategy.select(sel); strategy.returnTo(sel, playerPose);
+      const savedSel = isMulti() ? selByFaction.get(f) : sel;
+      const savedPose = isMulti() ? (poseByFaction.get(f) ?? null) : playerPose;
+      sel = savedSel != null && mineCity(savedSel) ? savedSel : g.factions[f].city;
+      strategy.refresh(g); strategy.select(sel); strategy.returnTo(sel, savedPose);
       document.body.dataset.screen = 'strategy'; hud();
+      const sb = seatBadge(f);
       // No sound of its own: the original changes months with no sound call (D43; the war-start phrase used to play here).
-      await banner(`${g.year}年${g.month + 1}月·${MONTH_NAMES[g.month]}　${name(g.factions[g.player].ruler)}的回合`, colorOf(g.player));
+      await banner(`${g.year}年${g.month + 1}月·${MONTH_NAMES[g.month]}　${sb ? `${sb}·` : ''}${name(g.factions[f].ruler)}的回合`, colorOf(f));
+      if (isMulti()) await flushDigest(f);
     });
   },
 };
@@ -3996,32 +4304,34 @@ const commandOpen = () => busy || !!mapPick || blocking();
 const qualityIdle = () => !!g && ((mode === strategy && document.body.dataset.screen === 'strategy' && !commandOpen()) || (!!war && mode === war && !!war.myTurn && !war.st.busy && !mapPick && !blocking()));
 quality.watch(qualityIdle);
 async function endTurn() {
-  if (commandOpen() || g.current !== g.player) return;
+  const vf = viewerOf();
+  if (commandOpen() || g.current !== vf || $('.handoff-curtain')) return;
   if (!(await confirmBox('结束本月行动', `还剩 ${g.books} 张命令书，确定结束本月行动吗？`))) return;
-  if (busy || mapPick || g.current !== g.player) return;
+  if (busy || mapPick || g.current !== vf) return;
   g.endTurn = true; const f = endPlayer; endPlayer = null; f?.();
 }
 
 async function ending() {
   const o = g?.over;
   if (!o) return title();
-  const P = g.player;
+  const P = o.winner ?? o.faction ?? viewerOf();
   let stage;
   if (o.type === 'unify') {
     const ruler = g.factions[P].ruler;
     audio.playBgm('bgm-ending');
     // The realm whole on the map, in the player's colour, before the 军师 speaks (喜, bank 26 $85D4).
     // The HUD goes and any banner still up with it: the map alone, all one colour.
+    setViewer(P);
     strategy.refresh(g); strategy.resetView(); strategy.select?.(null); clear(); document.querySelectorAll('body > .banner').forEach((b) => b.remove());
-    await banner('天下统一', colorOf(P), 1600);
-    await message('天下统一', `${name(ruler)}大人，恭喜您统一全国！`, G.evaluator(g), 'joy');
+    await banner(o.lastHuman ? '群雄折服' : '天下统一', colorOf(P), 1600);
+    await message(o.lastHuman ? '霸业告成' : '天下统一', o.lastHuman ? `${name(ruler)}大人，其余真人诸侯皆已败退，恭喜您问鼎天下！` : `${name(ruler)}大人，恭喜您统一全国！`, G.evaluator(g, P), 'joy');
     await fade(true);
-    const officers = [...new Set(g.cities.flatMap((c) => c.officers))].filter((id) => id !== ruler);
+    const officers = [...new Set(g.cities.filter((c) => !o.lastHuman || c.faction === P).flatMap((c) => c.officers))].filter((id) => id !== ruler);
     const list = await fetch('data/thanks.txt', { cache: 'no-store' }).then((r) => (r.ok ? r.text() : '')).catch(() => '');
-    stage = await playUnification({ g, D, ruler, score: o.score, parts: G.unificationParts(g), officers, list: list.split('\n').map((l) => l.trim()).filter(Boolean), onReady: () => fade(false) });
+    stage = await playUnification({ g, D, ruler, score: o.score, parts: G.unificationParts(g, P), officers, list: list.split('\n').map((l) => l.trim()).filter(Boolean), onReady: () => fade(false) });
   } else if (o.type === 'gameover') {
     audio.playBgm('bgm-gameover'); await fade(true);
-    stage = await playFall([`${g.year}年${g.month + 1}月`, `${factionName(P)}军的旗帜，从这片大陆上消失了。`], '霸业成空', () => fade(false));
+    stage = await playFall([`${g.year}年${g.month + 1}月`, isMulti() ? '参战诸侯的旗帜，皆从这片大陆上消失了。' : `${factionName(P)}军的旗帜，从这片大陆上消失了。`], '霸业成空', () => fade(false));
   } else if (o.type === 'talent') {
     audio.playBgm('bgm-gameover'); await fade(true);
     stage = await playFall(['天下武将不足三十人，乱世就此落幕。'], '人才凋零', () => fade(false));
@@ -4044,14 +4354,14 @@ async function quickTactical(aId = 38, dId = 51, terrain = 2, { month = g?.month
   // a 白兵 is fought from the war screen; on the title screen the unit labels would stay hidden
   document.body.dataset.screen = 'war';
   setMode(tview); document.body.classList.add('cine'); clear(); audio.playBgm('bgm-skirmish');
-  const looks = human === 'a' ? { a: 'attacker', d: 'defender' } : { a: 'defender', d: 'attacker' };
+  const looks = human === 'd' ? { a: 'defender', d: 'attacker' } : { a: 'attacker', d: 'defender' };
   const held = (id) => G.officerTroops(id, g.cities.find((c) => c.officers.includes(id))?.faction);
   troopLooks ??= { a: held(aId), d: held(dId) };
   await loadTroopLooks(looks, troopLooks);
   const res = await runTactical({ battle, hs: human, looks, troopLooks, view: tview, duel: duelStage(), audio, face, name, D, banner, message, profiles: battleProfiles, warm: () => prewarm(tview) });
   document.body.classList.remove('cine'); return res;
 }
-window.__game = { qualityIdle, get g() { return g; }, get mode() { return document.body.dataset.screen; }, io, G, audio, strategy, tview, get war() { return war; }, get warNav() { return warNav; }, get warRoster() { return warRoster; }, pad: { get state() { return { zone: (z => z instanceof Element ? z.className || z.tagName : z)(padZone()), cur: { ...cur, hit: undefined }, input: document.body.dataset.input, family: pad.family, confirm: pad.confirm }; } }, debug: { renderer, quality, hud: () => hud(), addLog: (x) => addLog(x), cycleDock: (d) => commandDock.cycle?.(d), holdCommand: (on) => { busy = !!on; }, setupWar, fieldWar, cutIn, quickTactical, settleMenu, duelView: dview, post, show: (k) => setMode({ strategy, tview, dview }[k]) } };
+window.__game = { qualityIdle, get g() { return g; }, get viewer() { return viewerOf(); }, setViewer, handoffCurtain, get mode() { return document.body.dataset.screen; }, io, G, audio, strategy, tview, get war() { return war; }, get warNav() { return warNav; }, get warRoster() { return warRoster; }, pad: { get state() { return { zone: (z => z instanceof Element ? z.className || z.tagName : z)(padZone()), cur: { ...cur, hit: undefined }, input: document.body.dataset.input, family: pad.family, confirm: pad.confirm }; } }, debug: { renderer, quality, hud: () => hud(), addLog: (x) => addLog(x), cycleDock: (d) => commandDock.cycle?.(d), holdCommand: (on) => { busy = !!on; }, setupWar, fieldWar, cutIn, quickTactical, settleMenu, duelView: dview, post, show: (k) => setMode({ strategy, tview, dview }[k]) } };
 // A fresh start shows the boot splash first (not a record loading, nor back from 记录编辑); the title, and its music, start
 // when it is over. Pages driven by Playwright (navigator.webdriver: the tests and capture tools, which go straight to their
 // scene through the debug hooks) start at the title unless they ask for the splash with window.__splash = true.

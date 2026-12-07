@@ -61,7 +61,7 @@ const SUBLIST = { def: [1, 4, 6, 10], att: [1, 6, 11, 14] };
 export class Field {
   constructor(g, war, humanSide) {
     const D = data();
-    this.g = g; this.war = war; this.human = humanSide; // 'att' | 'def' | null
+    this.g = g; this.war = war; this.human = humanSide; // 'att' | 'def' | 'both' | null
     takeLevelUps(g); // level-ups from fights the player did not see (AI wars, a test 白兵) are not told in this one
     this.map = D.maps[war.city];
     this.r = rng(g);
@@ -106,6 +106,7 @@ export class Field {
     return f;
   }
   O(id) { return this.g.officers[id]; }
+  isHuman(s) { return this.human === 'both' ? (s === 'att' || s === 'def') : this.human === s; }
   get alive() { return this.units.filter((u) => !u.gone); }
   side(s) { return this.alive.filter((u) => u.side === s); }
   terr(x, y) { return this.map[y][x]; }
@@ -205,8 +206,8 @@ export class Field {
   // battle (player commands one side) and calls settle(); otherwise it is fought out by the AI.
   attack(a, d) {
     this.pool[a.side] -= ATTACK_COST;
-    const humanIn = this.human && (a.side === this.human || d.side === this.human);
-    const battle = new Tactical(this.g, a.id, d.id, this.terr(d.x, d.y), this.r, { human: humanIn ? (a.side === this.human ? 'a' : 'd') : null });
+    const aH = this.isHuman(a.side), dH = this.isHuman(d.side), humanIn = aH || dH;
+    const battle = new Tactical(this.g, a.id, d.id, this.terr(d.x, d.y), this.r, { human: aH && dH ? 'both' : aH ? 'a' : dH ? 'd' : null });
     const res = { battle };
     res.settle = () => { Object.assign(res, battle.result()); delete res.pending; this.applySkirmish(a, d, res); return res; };
     res.auto = () => { battle.runAuto(); return res.settle(); };
@@ -260,7 +261,7 @@ export class Field {
     const g = this.g, f = this.faction(u.side);
     const room = (c) => this.headcount(c) < 10;
     const ok = (c) => (g.cities[c].faction === f || g.cities[c].faction === NONE) && room(c);
-    if (u.side === this.human) return roads(this.war.city).filter(ok);
+    if (this.isHuman(u.side)) return roads(this.war.city).filter(ok);
     if (u.side === 'att') return [this.war.from];
     const near = roads(this.war.city), own = near.find((c) => g.cities[c].faction === f && room(c));
     if (own != null) return [own];
@@ -352,7 +353,8 @@ export class Field {
   }
   hitChance(u, t) {
     const d = this.dist(u, t); if (d >= 6) return 0;
-    const a = this.O(u.id), b = this.O(t.id), D = u.side === this.human || !this.human ? 10 : [5, 10, 20][this.g.level];
+    const bothH = this.isHuman('att') && this.isHuman('def'), noneH = !this.isHuman('att') && !this.isHuman('def');
+    const a = this.O(u.id), b = this.O(t.id), D = bothH || noneH || this.isHuman(u.side) ? 10 : [5, 10, 20][this.g.level];
     let s = ([15, 10, 5, 0, -5, -10][d] + Math.max(a.int - b.int, 0) + 2 * Math.max(a.level - b.level, 0) + D) & 255;
     if (s & 128) s = 0;
     return Math.min(95, Math.max(5, s));

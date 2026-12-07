@@ -63,14 +63,16 @@ export function createStrategy(ctx) {
   let territoryOnly = null;
   const shownOwner = (c) => (territoryOnly == null || c.faction === territoryOnly ? c.faction : NONE);
   function tint(g) {
-    let changed = tintPlayer !== g.player;
+    const vp = g.viewer ?? g.player;
+    let changed = tintPlayer !== vp;
     for (const c of g.cities) if (tintOwners[c.id] !== shownOwner(c)) changed = true;
     if (!changed) return;
-    world.tint((cid) => { const f = shownOwner(g.cities[cid]); return f === NONE ? null : ownerColor(f); }, (cid) => shownOwner(g.cities[cid]), g.player);
-    tintPlayer = g.player; for (const c of g.cities) tintOwners[c.id] = shownOwner(c);
+    world.tint((cid) => { const f = shownOwner(g.cities[cid]); return f === NONE ? null : ownerColor(f); }, (cid) => shownOwner(g.cities[cid]), vp);
+    tintPlayer = vp; for (const c of g.cities) tintOwners[c.id] = shownOwner(c);
   }
   // Recolour from the game state: owner colour, officer count, ruler crown. A war passes its own count (Field.headcount).
   function refresh(g, officerCount = (c) => c.officers.length) {
+    const vp = g.viewer ?? g.player;
     setSeason(g.month);
     territoryGame = g;
     if (territoryOn) { tint(g); world.setTerritory?.(true); }
@@ -78,8 +80,8 @@ export function createStrategy(ctx) {
       const m = marks[c.id], col = colorOf(c.faction);
       m.flag.material.color.set(col); m.flag.material.emissive.set(col); m.el.style.setProperty('--c', col); m.el.style.setProperty('--ink', tagInk(col));
       m.glaze = c.faction === NONE ? null : new THREE.Color(col); // unowned cities keep plain grey tile
-      m.el.classList.toggle('mine', c.faction === g.player);
-      m.el.innerHTML = tagHtml(cityName(c.id), factionName(g, c.faction), { mine: c.faction === g.player, none: c.faction === NONE, count: officerCount(c) });
+      m.el.classList.toggle('mine', c.faction === vp);
+      m.el.innerHTML = tagHtml(cityName(c.id), factionName(g, c.faction), { mine: c.faction === vp, none: c.faction === NONE, count: officerCount(c) });
       m.ruled = g.factions.some((f) => f.ruler != null && f.city === c.id && c.officers.includes(f.ruler));
       m.crown.visible = m.ruled && !scenicOn;
     }

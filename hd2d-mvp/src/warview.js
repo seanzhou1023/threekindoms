@@ -24,7 +24,10 @@ export { STRAT_SCENE, STRAT_FX } from './war/shared.js';
 export { woodsOf, tween, GREY_LIGHTS, SUN_CLEAR, SUN_K, keySun } from './war/shared.js';
 
 export function createWarView(ctx, field) {
-  const wv = { ctx, field, T0: performance.now(), threatOn: false, threatKey: null };
+  const wv = {
+    ctx, field, T0: performance.now(), threatOn: false, threatKey: null, deploySide: null,
+    mySide() { return this.deploySide ?? (field.human === 'both' ? field.turn : field.human); },
+  };
   Object.assign(wv, makeBoard(wv));
   Object.assign(wv, makeUnits(wv));
   Object.assign(wv, makeOverlay(wv));
@@ -64,8 +67,9 @@ export function createWarView(ctx, field) {
       wv.cutout(wv.camera, [...wv.views.values()].filter((v) => !wv.view.tactical && !v.fading && v.g.parent).map((v) => (v.body.updateWorldMatrix(true, false), v.body)));
       wv.waterTex.offset.set(time * 0.03, Math.sin(time * 0.5) * 0.02); wv.dressing.update(time);
       // The enemy's threat (第 3 期): while the view is on, what field.threat forecasts, for the enemy under the pointer alone when there is one.
-      if (wv.threatOn && wv.human && !field.over) {
-        const foe = wv.human === 'att' ? 'def' : 'att', h = wv.st.hoverCell, one = h && field.unitAt(h.x, h.y), key = `${field.day}:${field.turn}:${field.pool[foe]}:${one?.side === foe ? one.id : ''}:${field.alive.map((u) => `${u.x},${u.y},${u.stop | 0},${u.qimen | 0}`).join(';')}`;
+      const ms = wv.mySide();
+      if (wv.threatOn && ms && !field.over) {
+        const foe = ms === 'att' ? 'def' : 'att', h = wv.st.hoverCell, one = h && field.unitAt(h.x, h.y), key = `${field.day}:${field.turn}:${field.pool[foe]}:${one?.side === foe ? one.id : ''}:${field.alive.map((u) => `${u.x},${u.y},${u.stop | 0},${u.qimen | 0}`).join(';')}`;
         if (key !== wv.threatKey) { wv.threatKey = key; wv.setThreat(field.threat(foe, one?.side === foe ? one : null)); }
       } else if (wv.threatKey != null) { wv.threatKey = null; wv.setThreat(null); }
       wv.overlayTick(time); // the range layer and the route: what changed goes up once a frame; slow breathing glow
@@ -116,7 +120,8 @@ export function createWarView(ctx, field) {
     playStrategy: wv.playStrategy, playAttack: wv.playAttack, // also driven by tests/war.test.mjs and tests/levelup.test.mjs
     faceToward: (u, x, z) => wv.faceToward(wv.views.get(u), new THREE.Vector3(x, 0, z)), // review captures and tests: turn a figure as if he marched that way
     facing: (u) => { const v = wv.views.get(u); return { row: v.frames?.[v.frame] ?? null, flip: v.flip }; },
-    get myTurn() { return field.turn === wv.human && !field.over; }, // the frame-rate watch (src/app.js) judges only the player's own idle turn
+    get activeSide() { return wv.mySide(); },
+    get myTurn() { const ms = wv.mySide(); return !!ms && field.turn === ms && !field.over; }, // the frame-rate watch (src/app.js) judges only the player's own idle turn
     get yaw() { return wv.view.yawGoal; }, // kept by 战场中断 (src/app.js suspendWar)
     spriteOf: (u) => wv.views.get(u)?.g, // review captures and probes (read-only)
     flatState: wv.flatState, // the flat painted map draws from it each frame (src/war/probe.js)

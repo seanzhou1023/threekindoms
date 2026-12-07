@@ -401,10 +401,11 @@ export async function createStrategyFlat(ctx) {
   const shownOwner = (c) => (territoryOnly == null || c.faction === territoryOnly ? c.faction : NONE);
   function paintTint(gs) {
     initTint();
-    let changed = tintPlayer !== gs.player;
+    const vp = gs.viewer ?? gs.player;
+    let changed = tintPlayer !== vp;
     for (const c of gs.cities) if (tintOwners[c.id] !== shownOwner(c)) changed = true;
     if (!changed) return;
-    tintPlayer = gs.player; for (const c of gs.cities) tintOwners[c.id] = shownOwner(c);
+    tintPlayer = vp; for (const c of gs.cities) tintOwners[c.id] = shownOwner(c);
     const hues = gs.cities.map((c) => (tintOwners[c.id] === NONE ? null : new THREE.Color(HUES[c.faction]).convertLinearToSRGB())), d = tintPx.data;
     for (let i = 0; i < tintCells.length; i++) {
       const hue = tintCells[i] < 0 ? null : hues[tintCells[i]], p = i * 4;
@@ -697,6 +698,7 @@ export async function createStrategyFlat(ctx) {
     return { el, box, dy: 0, w: 0, h: 0, far: null };
   });
   function refresh(gs, officerCount = (c) => c.officers.length) {
+    const vp = gs.viewer ?? gs.player;
     setSeason(gs.month);
     territoryGame = gs; if (territoryOn) paintTint(gs);
     crowned = gs.cities.filter((c) => gs.factions.some((f) => f.ruler != null && f.city === c.id && c.officers.includes(f.ruler))).map((c) => c.id);
@@ -704,8 +706,8 @@ export async function createStrategyFlat(ctx) {
       const m = marks[c.id];
       flagColors[c.id] = colorOf(c.faction);
       m.el.style.setProperty('--c', flagColors[c.id]); m.el.style.setProperty('--ink', tagInk(flagColors[c.id]));
-      m.el.classList.toggle('mine', c.faction === gs.player);
-      m.el.innerHTML = tagHtml(cityName(c.id), factionName(gs, c.faction), { mine: c.faction === gs.player, none: c.faction === NONE, count: officerCount(c) });
+      m.el.classList.toggle('mine', c.faction === vp);
+      m.el.innerHTML = tagHtml(cityName(c.id), factionName(gs, c.faction), { mine: c.faction === vp, none: c.faction === NONE, count: officerCount(c) });
     }
     measured = false;
   }

@@ -89,11 +89,11 @@ export function resolveWar(g, war, res) {
   // honoured before anything is placed automatically, so the other side's overflow cannot take the
   // ownerless city or the room the player was shown; a choice that still does not fit falls through.
   // The winners always keep at least one officer in the battle city they hold.
-  const chosen = (ids, f, garrison) => {
-    if (!res.placement) return ids;
-    const keep = garrison && city.officers.length === 0 && !ids.some((id) => res.placement[id] === war.city) ? ids[0] : null;
+  const chosen = (ids, f, garrison, map = res.placement) => {
+    if (!map) return ids;
+    const keep = garrison && city.officers.length === 0 && !ids.some((id) => map[id] === war.city) ? ids[0] : null;
     return ids.filter((id) => {
-      const p = res.placement[id];
+      const p = map[id];
       if (id === keep || p == null) return true;
       if (p === 'ronin' && !isRuler(g, id)) { const n = roads(war.city)[r(8)]; toRoninAt(g, id, n ?? war.city); return false; }
       const c = g.cities[p];
@@ -112,8 +112,10 @@ export function resolveWar(g, war, res) {
     if (over.length) toRoninAt(g, id, dest);
   }
   let queue = [...res.survivors[winSide].filter((id) => !left.has(id)), ...prisoners], back = loserQueue(res);
-  if (res.placementSide === winSide) queue = chosen(queue, winF, true);
-  else if (res.placementSide === loseSide) back = chosen(back, loseF, false);
+  const winMap = res.placements?.[winSide] ?? (res.placementSide === winSide ? res.placement : null);
+  const loseMap = res.placements?.[loseSide] ?? (res.placementSide === loseSide ? res.placement : null);
+  if (winMap) queue = chosen(queue, winF, true, winMap);
+  if (loseMap) back = chosen(back, loseF, false, loseMap);
   // Winners (and their prisoners) fill the battle city, then neighbouring own / ownerless cities.
   queue = place(g, winF, queue, war.city);
   while (queue.length) {

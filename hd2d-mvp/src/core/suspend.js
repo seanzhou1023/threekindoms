@@ -62,7 +62,7 @@ export async function withSuspendLock(fn, { legacyFallback = false } = {}) {
 const parse = (s) => { try { return s ? JSON.parse(s) : null; } catch { return null; } };
 function valid(rec) {
   if (!rec || typeof rec !== 'object' || rec.version !== SUSPEND_VERSION) return null;
-  if (!rec.war || !rec.field || !Array.isArray(rec.field.units) || !['att', 'def'].includes(rec.side) || !rec.after) return null;
+  if (!rec.war || !rec.field || !Array.isArray(rec.field.units) || !['att', 'def', 'both'].includes(rec.side) || !rec.after) return null;
   return upgrade(rec.g) ? rec : null;
 }
 

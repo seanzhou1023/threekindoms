@@ -108,7 +108,7 @@ export class Duel {
   // human: the human-controlled skirmish side, if any. The original seats the duel's two generals by
   // controller (`$CD69`): an AI attacker facing a human defender is swapped so the human sits at index 0.
   constructor(side, r, g, human = null) {
-    this.side = side; this.r = r; this.n = 0; this.order = []; this.actions = []; this.result = null; this.isRuler = g ? (id) => isRuler(g, id) : null;
+    this.side = side; this.r = r; this.human = human; this.n = 0; this.order = []; this.actions = []; this.result = null; this.isRuler = g ? (id) => isRuler(g, id) : null;
     // 先手基值 is set once from the HP each general enters the duel with ($B230 → $04B3/B4); later rounds
     // and the retreat roll reuse it, so wounds taken during the duel don't slow him or his escape.
     const b = (x) => Math.floor((x.hp + x.o.war) / 10) + 20 - x.eq.weight;
@@ -116,6 +116,7 @@ export class Duel {
     this.seat = human === 'd' ? ['d', 'a'] : ['a', 'd'];
     this.init = { a: 0, d: 0 }; this.curse = { a: 0, d: 0 }; this.taunted = { a: false, d: false }; this.last = 0;
   }
+  isHuman(s) { return this.human === 'both' ? (s === 'a' || s === 'd') : this.human === s; }
   base(s) { return this.base0[s]; }
   hitChance(s) { const me = this.side[s], foe = this.side[s === 'a' ? 'd' : 'a']; return HIT[me.eq.wgrp][foe.eq.wgrp]; }
   // `bank23:$B8D3` reads the striker's own 骂倒 counter (`$04B5,Y`, Y = `$04AA`) before it looks at the command: while

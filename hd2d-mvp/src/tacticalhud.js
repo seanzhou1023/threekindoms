@@ -42,7 +42,7 @@ const TACTIC_TIP = {
 };
 // The tactic badges (暴力倾向@devblog, 2026-11-13): the character each running effect wears on the field's tags (tacticalview.js
 // FX_CHAR), on the cards and on the tactic buttons, and what it does to the side it works on.
-const FX_INFO = { bind: ['缚', '被咒缚', '将领无法移动，仍可攻击相邻之敌'], xbow: ['弩', '强弩', '弓兵射程增至6格'], fire: ['火', '火矢', '弓兵远射威力提升'], morale: ['气', '士气向上', '全军攻击提升'] };
+const FX_INFO = { bind: ['缚', '被咒缚', '将领无法移动，仍可攻击相邻之敌'], demoralize: ['丧', '士气下降', '怯战乱军心，全军攻击下降'], xbow: ['弩', '强弩', '弓兵射程增至6格'], fire: ['火', '火矢', '弓兵远射威力提升'], morale: ['气', '士气向上', '全军攻击提升'] };
 // One troop type's mark, the same in a formation's picture and in the picker's legend: 步 a disc, 弓 a triangle, 骑 a diamond.
 const kindMark = (k, cx, cy, r) => k === 'arc' ? `<path class="k-arc" d="M${cx} ${cy - r * 1.2}L${cx + r * 1.15} ${cy + r * 0.85}L${cx - r * 1.15} ${cy + r * 0.85}Z"/>`
   : k === 'cav' ? `<path class="k-cav" d="M${cx} ${cy - r * 1.3}L${cx + r * 1.3} ${cy}L${cx} ${cy + r * 1.3}L${cx - r * 1.3} ${cy}Z"/>` : `<circle class="k-${k}" cx="${cx}" cy="${cy}" r="${r}"/>`;
@@ -57,13 +57,24 @@ function formationSvg(f, kinds, side) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // warm: run once the field is first laid, before anything shows on it (app.js: its shaders compile while the cut-in covers it).
-export async function runTactical({ battle, hs, looks, troopLooks = {}, view, duel: stage, audio, face, name, D, banner, message, profiles = null, warm = null }) {
-  const S = battle.side[hs], E = S.foe, es = hs === 'a' ? 'd' : 'a';
-  const root = h('div', { class: 'tq', 'data-side': looks[hs] });
+export async function runTactical({ battle, hs, looks, troopLooks = {}, view, duel: stage, audio, face, name, D, banner, message, profiles = null, warm = null, pad = null, seats = null, factions = null, handoff = null }) {
+  const pvp = hs === 'both';
+  const dualPad = pvp && Number.isInteger(seats?.[factions?.a]?.pad) && Number.isInteger(seats?.[factions?.d]?.pad) && (pad?.connectedCount?.() ?? 0) >= 2;
+  let cmdSide = pvp ? 'a' : hs;
+  let roundMode = pvp && !dualPad; // default Round-Command Mode on single mouse/touch/shared pad; Dual-Pad starts continuous with Command Pause
+  let roundStep = 0; // 0: Attacker planning, 1: Defender planning in Round-Command Mode
+  const autoBy = { a: false, d: false };
+  const queuedBy = { a: null, d: null };
+  const curSide = () => (pvp ? cmdSide : hs);
+  const S0 = () => battle.side[curSide()], E0 = () => S0().foe, es0 = () => (curSide() === 'a' ? 'd' : 'a');
+  const syncSeatPad = (s) => { const idx = seats?.[factions?.[s]]?.pad; pad?.setSeatPad?.(Number.isInteger(idx) ? idx : null); };
+  const root = h('div', { class: 'tq', 'data-side': looks[pvp ? 'a' : hs] });
   document.body.append(root);
   // The battle opens paused: orders and tactics (定身 first, say) can be set before anything moves, and
   // nothing advances until the player starts it (开始交战, ▶ 继续 or Space).
-  let paused = true, auto = false, speed = paceSpeed(), wake = null, queued = null, casting = false; // queued: tactic the loop plays next; casting: ours is playing
+  let paused = true, speed = paceSpeed(), wake = null, casting = false; // queuedBy: tactic(s) the loop plays next; casting: ours is playing
+  const getAuto = (s = curSide()) => autoBy[s];
+  const setAuto = (s, v) => { autoBy[s] = !!v; };
   // The 白兵 plays at half the rate its button reads: the player found the old 0.5× right for 1× and the old 1×
   // for 2× (playtest, 2026-10-29), so 1× is twice the 480-frame round measured in the original.
   const rate = () => speed / 2;
@@ -107,7 +118,7 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
     // (looking, below in the loop): ▶ 继续 pressed while it waits does not let the fight go on behind it.
     while (acting) await sleep(20);
     if (battle.over) { looking = false; return; }
-    try { await profiles(['a', 'd'].map((s) => ({ id: battle.side[s].id, hp: hp(s), soldiers: battle.troops(s), side: s, mine: s === hs }))); } finally { looking = false; setPaused(was); }
+    try { await profiles(['a', 'd'].map((s) => ({ id: battle.side[s].id, hp: hp(s), soldiers: battle.troops(s), side: s, mine: pvp ? s === curSide() : s === hs }))); } finally { looking = false; setPaused(was); }
   };
 
   let log0 = null; // a line for the log once it is up (the castle's formation, which is not chosen)
@@ -116,77 +127,81 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
   // ownOnly: while the formation is being chosen only our men stand on the field, as the original shows none of
   // the enemy's until both are chosen (analysis/runtime/skirmish-natural/skirmish-entry.png); pointing at a
   // formation lines ours up in it. The field stays laid, so only the men are made again (tacticalview sameField).
-  const redeploy = (ownOnly = false) => {
+  const redeploy = (onlySide = null) => {
     battle.units = []; battle.deploy();
-    if (ownOnly) battle.units = battle.units.filter((u) => u.side === hs);
+    if (onlySide) battle.units = battle.units.filter((u) => u.side === onlySide);
     view.build(battle, looks, troopLooks);
   };
-  const choosing = !(hs === 'd' && battle.castleDef);
-  // Picked, pointed at and deployed are three things (D32 §7): pointing at a card (the pointer, the keys' or the pad's focus) lines
-  // ours up in it to look at; a click or the confirm key picks it; only 部署 deploys, and it deploys the picked one, never one only
-  // pointed at. The picker opens on the formation he (else the army) deployed last, 长蛇 the first time.
-  let selected = choosing ? lastForm.get(S.id) ?? armyForm ?? 0 : 0;
-  S.formation = selected;
-  redeploy(choosing);
-  await warm?.();
-  if (choosing) {
-    // The squads this general fields and each one's troop type (the split is the same in every formation: core/tactical.js deploy()).
-    const kinds = []; for (const u of battle.units) if (u.side === hs && u.kind !== 'gen') kinds[u.idx] = u.kind;
+  async function pickFormationFor(side) {
+    const Side = battle.side[side], Foe = Side.foe, foeSide = side === 'a' ? 'd' : 'a';
+    if (side === 'd' && battle.castleDef) {
+      Side.formation = 0;
+      log0 = `${name(Side.id)}守城，用城池阵`;
+      return false;
+    }
+    if (pvp && handoff && factions?.[side] != null) await handoff(factions[side], `白兵列阵 · ${side === 'a' ? '攻方' : '守方'}选择阵形`);
+    syncSeatPad(side);
+    let selected = lastForm.get(Side.id) ?? (pvp ? 0 : armyForm) ?? 0;
+    Side.formation = selected;
+    redeploy(side);
+    const kinds = []; for (const u of battle.units) if (u.side === side && u.kind !== 'gen') kinds[u.idx] = u.kind;
     const count = (k) => kinds.filter((x) => x === k).length;
-    let framePick = () => {}; // fits the field between the picker's two bands
-    let shown = selected, note = () => {}; // note: what is picked and what is only looked at, set once the picker is made
-    const look = (i) => { if (i === shown) return; shown = i; S.formation = i; redeploy(true); note(); };
-    S.formation = await new Promise((resolve) => {
+    let framePick = () => {};
+    let shown = selected, note = () => {};
+    const look = (i) => { if (i === shown) return; shown = i; Side.formation = i; redeploy(side); note(); };
+    Side.formation = await new Promise((resolve) => {
       const duelist = (X, cls) => h('div', { class: `tq-vs-side ${cls}` }, figure(X.id), h('b', {}, name(X.id)), h('span', {}, `兵 ${X.o.soldiers}　武 ${X.o.war}　智 ${X.o.int}`));
       const cards = FORMATIONS.map((n, i) => h('button', { class: 'tq-form', 'aria-pressed': 'false', onmouseenter: () => look(i), onfocus: () => look(i),
         onclick: (e) => { if (fresh(e, { pick: true })) choose(i); },
-        // From the keys: Enter on another card picks it (the click above); a new Enter on the picked one deploys it (held: refused).
-        onkeydown: (e) => { if (e.key === 'Enter' && !e.fromPad && i === selected) { e.preventDefault(); go(e); } } }, // the pad's A comes as an Enter too: it only picks, X deploys
+        onkeydown: (e) => { if (e.key === 'Enter' && !e.fromPad && i === selected) { e.preventDefault(); go(e); } } },
         h('i', { class: 'tq-picked' }, '已选'),
-        h('div', { class: 'tq-form-svg', html: formationSvg(D.formations[i], kinds, hs) }), h('b', {}, n),
-        // (the picture shows how each stands; the line says what it is for)
+        h('div', { class: 'tq-form-svg', html: formationSvg(D.formations[i], kinds, side) }), h('b', {}, n),
         h('small', {}, ['左右绕袭，中路薄', '两翼包抄', '正面冲击力强', '正面坚守'][i])));
       const peek = h('p', { class: 'tq-peeknote' });
       const go = (e) => {
         if (!fresh(e) || pick.classList.contains('out')) return;
-        lastForm.set(S.id, selected); armyForm = selected;
+        lastForm.set(Side.id, selected); if (!pvp) armyForm = selected;
         removeEventListener('resize', framePick);
         pick.classList.add('out'); setTimeout(() => { pick.remove(); resolve(selected); }, 260);
       };
       const deploy = h('button', { class: 'tq-btn primary tq-deploy arming', 'data-pad': 'x', onclick: go });
       note = () => {
         cards.forEach((c, i) => { c.classList.toggle('on', i === selected); c.classList.toggle('peek', i === shown && i !== selected); c.setAttribute('aria-pressed', String(i === selected)); });
-        const keys = document.body.dataset.input !== 'pad'; // the pad's 部署 shows its button
+        const keys = document.body.dataset.input !== 'pad';
         peek.textContent = shown !== selected ? `预览：${FORMATIONS[shown]}（未选；点击或按确认键选中）` : `已选：${FORMATIONS[selected]}${keys ? '（在卡上再按 Enter 即部署）' : ''}`;
-        deploy.replaceChildren(`部署${FORMATIONS[selected]}阵`, h('kbd', { class: 'pad-only' }));
+        deploy.replaceChildren(`${pvp ? (side === 'a' ? '攻方锁定' : '守方锁定') : '部署'}${FORMATIONS[selected]}阵`, h('kbd', { class: 'pad-only' }));
       };
       const choose = (i) => { selected = i; look(i); note(); };
-      // The pointer leaving the cards shows the picked one again.
       const forms = h('div', { class: 'tq-forms', onmouseleave: () => look(selected) }, ...cards);
-      // The field is the picture to choose by (暴力倾向@devblog, 2026-11-13): the title keeps to a band at the top and the cards to one at
-      // the bottom, nothing darkens or blurs the ground between, and the camera fits the board into that gap (framePick), so every
-      // squad and its troop chip shows as the pointed-at formation lines them up. The legend names the marks the cards draw.
       const legend = h('div', { class: 'tq-kinds', 'aria-label': '我军编成' }, h('span', { class: 'gn' }, h('i', { html: '<svg viewBox="0 0 12 12"><circle class="gn" cx="6" cy="6" r="4.6"/></svg>' }), '将'),
         ...[['inf', '步兵'], ['arc', '弓兵'], ['cav', '骑兵']].filter(([k]) => count(k)).map(([k, n]) => h('span', {}, h('i', { html: `<svg viewBox="0 0 12 12">${kindMark(k, 6, 6, 3.8)}</svg>` }), `${n} ×${count(k)}`)));
-      const head = h('div', { class: 'tq-form-head' }, h('h2', {}, '选择阵形'),
-        h('p', { class: 'tq-sub' }, `${name(S.id)} 率兵 ${S.o.soldiers}，迎战 ${name(E.id)}（${E.o.soldiers}）`));
+      const head = h('div', { class: 'tq-form-head' }, h('h2', {}, pvp ? `选择阵形 · ${side === 'a' ? '攻方' : '守方'}` : '选择阵形'),
+        h('p', { class: 'tq-sub' }, `${name(Side.id)} 率兵 ${Side.o.soldiers}，迎战 ${name(Foe.id)}（${Foe.o.soldiers}）`));
       const foot = h('div', { class: 'tq-form-foot' }, legend, forms, h('div', { class: 'tq-deploybar' }, peek, deploy));
       const pick = h('div', { class: 'tq-formation' },
-        duelist(S, `me ${hs === 'a' ? 'l' : 'r'} ${looks[hs]}`), duelist(E, `foe ${es === 'a' ? 'l' : 'r'} ${looks[es]}`), head, foot);
+        duelist(Side, `me ${side === 'a' ? 'l' : 'r'} ${looks[side]}`), duelist(Foe, `foe ${foeSide === 'a' ? 'l' : 'r'} ${looks[foeSide]}`), head, foot);
       framePick = () => { if (pick.isConnected) view.setInsets?.(head.getBoundingClientRect().bottom + 6, Math.max(0, innerHeight - foot.getBoundingClientRect().top + 6)); };
       note();
       root.append(pick);
-      framePick(); setTimeout(framePick, 600); addEventListener('resize', framePick); // again once the bands have risen in
-      markStage(); // a click, key or press that brought the picker up does not pick or deploy here
+      framePick(); setTimeout(framePick, 600); addEventListener('resize', framePick);
+      markStage();
       setTimeout(() => deploy.classList.remove('arming'), GUARD);
       cards[selected].focus({ preventScroll: true });
     });
+    return true;
+  }
+  const choosing = pvp ? true : !(hs === 'd' && battle.castleDef);
+  redeploy(choosing ? (pvp ? 'a' : hs) : null);
+  await warm?.();
+  if (pvp) {
+    await pickFormationFor('a');
+    await pickFormationFor('d');
   } else {
-    S.formation = 0;
-    log0 = `${name(S.id)}守城，用城池阵`;
+    await pickFormationFor(hs);
   }
   redeploy();
-  battle.aiCommands(es); battle.aiTactic(es);
+  if (!pvp) { const es = hs === 'a' ? 'd' : 'a'; battle.aiCommands(es); battle.aiTactic(es); }
+  else { cmdSide = 'a'; roundStep = 0; syncSeatPad('a'); }
 
   // ---------- Console ----------
   const top = h('div', { class: 'tq-top' }), con = h('div', { class: 'tq-console' }), feed = h('div', { class: 'tq-feed' });
@@ -206,7 +221,7 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
   };
   let toldCapture = false, fxHold = null; // fxHold: the effects as they stood before our cast, shown until its performance has told the outcome
   const card = (s) => {
-    const X = battle.side[s], troops = battle.troops(s), mine = s === hs;
+    const X = battle.side[s], troops = battle.troops(s), mine = s === curSide();
     return h('div', { class: `tq-card ${mine ? 'me' : 'foe'} ${s === 'a' ? 'l' : 'r'} ${looks[s]}` },
       profiles ? h('button', { class: 'tq-face', title: '资料：双方武将的详细能力与装备', 'aria-label': `${name(X.id)}的资料`, onclick: () => showProfiles() }, avatar(X.id)) : h('div', { class: 'tq-face' }, avatar(X.id)),
       h('div', { class: 'tq-info' },
@@ -231,8 +246,15 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
   // Phone, on the pad (a handheld's own): an order given folds its row away, and the focus goes back to that row's folded button
   // (else the redraw's restore takes the nearest control, 全军撤退 under 全军).
   const padBack = (sel) => { if (document.body.dataset.input === 'pad') con.querySelector(sel)?.focus(); };
+  const switchCmdSide = (next) => {
+    if (!pvp || cmdSide === next) return;
+    cmdSide = next; root.dataset.side = looks[cmdSide]; syncSeatPad(cmdSide);
+    aiming = false; armed = null; open = null;
+    drawTop(); drawConsole();
+  };
   const drawConsole = () => {
-    const counts = Object.fromEntries(KINDS.map((k) => [k, battle.live.filter((u) => u.side === hs && u.kind === k).length]));
+    const cs = curSide(), S = battle.side[cs], es = cs === 'a' ? 'd' : 'a', E = S.foe, auto = getAuto(cs);
+    const counts = Object.fromEntries(KINDS.map((k) => [k, battle.live.filter((u) => u.side === cs && u.kind === k).length]));
     // 围 never strikes; whether it can take him is the 体力 bar's gate (core/tactical.js captureGate, endRound).
     const gateE = battle.captureGate(es), ring = gateE == null ? `${name(E.id)}忠诚 100，不会被擒` : `第4回合起，两部以上相邻且体力低于 ${gateE} 时可能擒获`;
     const rows = KINDS.slice().reverse().map((k) => h('div', { class: `tq-row ${counts[k] ? '' : 'none'}${PHONE && open === k ? ' open' : ''}`, 'data-kind': k },
@@ -255,39 +277,49 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
       h('div', { class: 'tq-seg', role: 'group', 'aria-label': '全军的将令' }, ...Object.entries(ALL).map(([c, [label, tip]]) => h('button', {
         class: `tq-cmd tq-allcmd ${KINDS.every((k) => S.cmd[k] === c) ? 'on' : ''}`, 'data-all': c, 'aria-label': label, 'aria-pressed': String(KINDS.every((k) => S.cmd[k] === c)), disabled: auto || battle.over,
         title: `${label}：${tip}${auto ? '\n自动中，由电脑下令' : ''}`,
-        onclick: () => { battle.commandAll(hs, c); log(`<em>${label}！</em>`); if (PHONE) { unfold(null); padBack('.tq-all .tq-fold'); } else drawConsole(); },
+        onclick: () => { battle.commandAll(cs, c); log(`<em>${pvp ? `${name(S.id)}：` : ''}${label}！</em>`); if (PHONE) { unfold(null); padBack('.tq-all .tq-fold'); } else drawConsole(); },
       }, h('i', {}, CMD_ICON[c]), CMD_SHORT[c]))));
     // Phone: a tactic's first tap only says what it does and costs (a mouse reads that off the button's tooltip) and the
     // second casts it; 全军撤退 asks the same way. Either lapses after a few seconds or when another is tapped.
     const told = PHONE && armed ? (armed === 'withdraw' ? '全军撤退：各队转身退出战场。' : `${TACTICS.find((t) => t.id === armed)?.name ?? ''}：${TACTIC_TIP[armed] ?? ''}`) : null;
     // 爆炎 flies the way the general faces (D87): its 3×3 is shown on the ground while the button is pointed at, or armed on a
     // phone; facing the board's edge it has nowhere to land and would waste its points, so it waits, saying why.
-    const landing = battle.blastAt?.(hs) ?? null; let blastOk = false;
+    const landing = battle.blastAt?.(cs) ?? null; let blastOk = false;
     let running = null; // (phone) the tactic of ours in force, worn by the folded strip
     const tacs = TACTICS.map((t) => {
       const edge = t.id === 'blast' && !landing && !!battle.blastAt;
-      const ok = S.tp >= t.cost && battle.canTactic(hs, t.id) && !edge && !auto && !battle.over && !queued && !casting && !battle.duel;
+      const ok = S.tp >= t.cost && battle.canTactic(cs, t.id) && !edge && !auto && !battle.over && !queuedBy[cs] && !casting && !battle.duel;
       if (t.id === 'blast') blastOk = ok;
       const aimAt = (on) => { if (t.id !== 'blast') return; aiming = on && ok; view.aim?.(aiming ? landing : null); };
-      const live = battle.untold(hs, t.id) ? 0 : Math.max(0, (fxHold?.fx ?? S.fx)[t.id] || 0); // ours running: the button wears the rounds left on its corner (not before a cast under 自动 is told)
+      const live = battle.untold(cs, t.id) ? 0 : Math.max(0, (fxHold?.side === cs ? fxHold.fx : S.fx)[t.id] || 0); // ours running: the button wears the rounds left on its corner (not before a cast under 自动 is told)
       if (live && !running) running = [t, live];
-      return h('button', { class: `tq-tac ${live ? `live fx-${t.id}` : ''}${PHONE && armed === t.id ? ' armed' : ''}`, disabled: !ok, title: `${TACTIC_TIP[t.id]}\n需战术点${t.cost}${S.tp < t.cost ? `，现有${S.tp}（每场按智力×13÷100给出）` : ''}${live ? `\n生效中，还剩 ${live} 回合` : !battle.canTactic(hs, t.id) ? '\n已有战术生效中' : edge ? '\n将领面朝战场边缘，前方没有落点' : ''}`,
-        onmouseenter: () => aimAt(true), onfocus: () => aimAt(true), onmouseleave: () => aimAt(false), onblur: () => aimAt(false), onclick: () => { if (queued || casting || battle.duel) return; if (phoneTouch() && armed !== t.id) { arm(t.id); unfold('tac'); return; } armed = null; queued = t.id; if (PHONE) open = null; drawConsole(); resume(); } },
-        h('b', {}, t.name), h('span', {}, t.cost), live ? h('u', { class: 'tq-tac-live', 'aria-label': `生效中，还剩 ${live} 回合` }, `${live}回合`) : null);
+      return h('button', { class: `tq-tac ${live ? `live fx-${t.id}` : ''}${queuedBy[cs] === t.id ? ' on' : ''}${PHONE && armed === t.id ? ' armed' : ''}`, disabled: !ok, title: `${TACTIC_TIP[t.id]}\n需战术点${t.cost}${S.tp < t.cost ? `，现有${S.tp}（每场按智力×13÷100给出）` : ''}${live ? `\n生效中，还剩 ${live} 回合` : !battle.canTactic(cs, t.id) ? '\n已有战术生效中' : edge ? '\n将领面朝战场边缘，前方没有落点' : ''}`,
+        onmouseenter: () => aimAt(true), onfocus: () => aimAt(true), onmouseleave: () => aimAt(false), onblur: () => aimAt(false), onclick: () => { if (queuedBy[cs] || casting || battle.duel) return; if (phoneTouch() && armed !== t.id) { arm(t.id); unfold('tac'); return; } armed = null; queuedBy[cs] = t.id; if (PHONE) open = null; drawConsole(); if (!pvp || !roundMode) resume(); } },
+        h('b', {}, t.name), h('span', {}, queuedBy[cs] === t.id ? '已备' : t.cost), live ? h('u', { class: 'tq-tac-live', 'aria-label': `生效中，还剩 ${live} 回合` }, `${live}回合`) : null);
     });
     const fold = PHONE ? h('button', { class: `tq-tac tq-tacfold${running ? ` live fx-${running[0].id}` : ''}`, 'aria-expanded': String(open === 'tac'), title: '战术',
       onclick: () => { if (open === 'tac') armed = null; unfold(open === 'tac' ? null : 'tac'); } },
       h('b', {}, '战术'), h('span', { 'aria-label': '战术点' }, S.tp), running ? h('u', { class: 'tq-tac-live', 'aria-label': `${running[0].name}生效中，还剩 ${running[1]} 回合` }, `${running[0].name}${running[1]}`) : null) : null;
     const tactics = h('div', { class: `tq-tactics${PHONE && open === 'tac' ? ' open' : ''}` }, ...tacs, fold);
+    const pvpBar = pvp ? h('div', { class: 'tq-pvp-bar' },
+      h('span', { class: `seat-pill ${cs === 'a' ? 'att' : 'def'}` }, `${cs === 'a' ? '攻方' : '守方'}下令：${name(S.id)}`),
+      h('button', { class: 'tq-btn', onclick: () => switchCmdSide(cs === 'a' ? 'd' : 'a') }, `切换${cs === 'a' ? '守方' : '攻方'}面板（Tab）`),
+      h('button', { class: `tq-btn ${roundMode ? 'on' : ''}`, title: '回合下令：每回合初暂停供攻守双方依次下令；关闭则连续交战（随时可按空格下令暂停）', onclick: () => { roundMode = !roundMode; drawConsole(); } }, roundMode ? '模式：回合下令' : '模式：连续交战'),
+      (paused || holding) && roundMode ? h('button', { class: 'tq-btn primary', onclick: (e) => {
+        if (roundStep === 0 && cs === 'a') { roundStep = 1; switchCmdSide('d'); if (opening) { const p = opening.querySelector('p'); if (p) p.innerHTML = `守方（${name(battle.side.d.id)}）请下达将令，就绪后开始交战`; } }
+        else { roundStep = 0; switchCmdSide('a'); if (!begun) begin(e); else setPaused(false); }
+      } }, roundStep === 0 && cs === 'a' ? '攻方就绪 · 交守方' : '双方就绪 · 开始本回合') : null,
+    ) : null;
     // Two low rows (orders; tactics and controls), so the field keeps most of the screen's height.
     con.replaceChildren(
-      h('div', { class: 'tq-orders' }, h('div', { class: 'tq-label' }, '将令'), ...rows, all),
+      ...(pvpBar ? [pvpBar] : []),
+      h('div', { class: 'tq-orders' }, h('div', { class: 'tq-label' }, pvp ? `${cs === 'a' ? '攻' : '守'}将令` : '将令'), ...rows, all),
       h('div', { class: 'tq-side' }, h('div', { class: 'tq-label' }, '战术'), tactics,
         h('div', { class: 'tq-ctrl' },
-          h('button', { class: `tq-btn ${paused || holding ? 'on' : ''}${holding ? ' pending' : ''}`, title: '暂停／继续（空格）', 'data-pad': 'start', onclick: (e) => (begun ? setPaused(!(paused || holding)) : begin(e)) }, paused || holding ? '▶ 继续' : '❚❚ 暂停', h('kbd', { class: 'pad-only' })),
+          h('button', { class: `tq-btn ${paused || holding ? 'on' : ''}${holding ? ' pending' : ''}`, title: '暂停／继续（空格）', 'data-pad': 'start', onclick: (e) => (begun ? setPaused(!(paused || holding)) : begin(e)) }, paused || holding ? '▶ 继续' : pvp ? '❚❚ 下令暂停' : '❚❚ 暂停', h('kbd', { class: 'pad-only' })),
           h('div', { class: 'tq-speed' }, h('kbd', { class: 'pad-only', 'data-glyph': 'lt' }), ...[0.5, 1, 2, 4].map((v) => h('button', { class: `tq-btn ${speed === v ? 'on' : ''}`, title: v < 1 ? '慢速：动画与节奏放慢一半' : null, onclick: () => { speed = v; view.setSpeed(rate()); drawConsole(); } }, `${v}×`)), h('kbd', { class: 'pad-only', 'data-glyph': 'rt' })),
-          h('button', { class: `tq-btn ${auto ? 'on' : ''}`, title: '由电脑按原版规则为我军下令', 'data-pad': 'y', onclick: () => { auto = !auto; if (auto) { battle.aiCommands(hs); } drawConsole(); } }, '自动', h('kbd', { class: 'pad-only' })),
-          h('button', { class: `tq-btn warn${PHONE && armed === 'withdraw' ? ' armed' : ''}`, onclick: () => { if (PHONE && armed !== 'withdraw') { arm('withdraw'); return; } armed = null; battle.withdrawAll(hs); log('<em>全军撤退！</em>'); drawConsole(); } }, PHONE && armed === 'withdraw' ? '确认撤退' : '全军撤退'))),
+          h('button', { class: `tq-btn ${auto ? 'on' : ''}`, title: '由电脑按原版规则为本方下令', 'data-pad': 'y', onclick: () => { setAuto(cs, !auto); if (getAuto(cs)) { battle.aiCommands(cs); } drawConsole(); } }, '自动', h('kbd', { class: 'pad-only' })),
+          h('button', { class: `tq-btn warn${PHONE && armed === 'withdraw' ? ' armed' : ''}`, onclick: () => { if (PHONE && armed !== 'withdraw') { arm('withdraw'); return; } armed = null; battle.withdrawAll(cs); log(`<em>${pvp ? `${name(S.id)}军` : ''}全军撤退！</em>`); drawConsole(); } }, PHONE && armed === 'withdraw' ? '确认撤退' : '全军撤退'))),
       ...(told ? [h('div', { class: 'tq-told' }, told, h('b', {}, armed === 'withdraw' ? '　再点「确认撤退」' : '　再点一次施展'))] : []));
     // the console is drawn anew after each event: the landing follows the general, and goes once 爆炎 cannot be thrown
     view.aim?.((aiming || (PHONE && armed === 'blast')) && blastOk ? landing : null); if (!blastOk) aiming = false;
@@ -307,7 +339,7 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
   const log = (x) => { feed.prepend(h('p', { html: x })); while (feed.children.length > 7) feed.lastChild.remove(); };
   const update = () => {
     drawTop();
-    const F = battle.side[es], gate = battle.captureGate(es);
+    const es = es0(), F = battle.side[es], gate = battle.captureGate(es);
     if (!toldCapture && gate != null && F.hp > 0 && F.hp < gate) {
       toldCapture = true;
       log(`<em>${name(F.id)}体力 ${F.hp}，已低于 ${gate}：各部改「围」便不再攻击他，第4回合起两部以上相邻即可能擒获</em>`);
@@ -315,22 +347,23 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
   };
   // The console stays shut until the performance ends: the rules settle at once, and 爆炎, which leaves no running effect
   // to bar a second one, could otherwise be thrown again before the first had landed (devblog #131).
-  async function useTactic(id) {
-    casting = true; fxHold = { a: battle.effects('a'), d: battle.effects('d'), fx: { ...S.fx } };
+  async function useTactic(side, id) {
+    casting = true; fxHold = { side, a: battle.effects('a'), d: battle.effects('d'), fx: { ...battle.side[side].fx } };
     try {
-      const ev = battle.tactic(hs, id);
+      const ev = battle.tactic(side, id);
       drawConsole(); drawTop();
       await announce(ev);
+      if (ev.ask) await answerTaunt(ev);
     } finally { casting = false; fxHold = null; drawTop(); drawConsole(); }
   }
   async function announce(ev) {
     // Cast → effect → outcome, so the result is not given away before the performance. No sound of its own from the cast to the
     // outcome, as on the original (all six traced, 咒缚 and 挑发 failing too: under the 白兵 theme alone, devblog #786 #787 黑色风车):
     // the remake's war-start phrase here was the original's 升级 phrase (123×4), and a failure added 取消, 爆炎's burst 爆音.
-    const mine = ev.side === hs;
+    const mine = pvp ? ev.side === 'a' : ev.side === hs;
     await banner(ev.name, mine ? '#6ab8ff' : '#ff8a70');
     await view.play({ ...ev, type: 'tactic' }, hooks);
-    log(`${mine ? '我军' : '敌军'}施展 <b>${ev.name}</b>：${!ev.ok ? '失败' : ev.id === 'blast' && !ev.center ? '炸弹飞出战场，没有爆炸' : '成功'}`);
+    log(`${pvp ? `${name(battle.side[ev.side].id)}军` : mine ? '我军' : '敌军'}施展 <b>${ev.name}</b>：${!ev.ok ? '失败' : ev.id === 'blast' && !ev.center ? '炸弹飞出战场，没有爆炸' : '成功'}`);
     if (!ev.ok) await banner(`${ev.name}·失败`, '#777');
   }
   const hooks = {
@@ -339,11 +372,15 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
     // 追击 at the edge (core/tactical.js pursue()), worded as the original's 18:7E / 18:FA. Silent, hit or not, as on the original
     // (traced 2026-11-26: docs/review-assets/2026-11-26/pursuit-audio); the remake had played the 升级 phrase (123×4) on a hit.
     pursuit: async (ev) => {
-      const p = ev.pursuit, nm = name(battle.side[ev.u.side].id), mine = ev.u.side === hs;
+      const p = ev.pursuit, nm = name(battle.side[ev.u.side].id), mine = pvp ? ev.u.side === 'a' : ev.u.side === hs;
       if (p.hit) { await banner(`${nm} 遭到追击　受到 ${p.dmg} 点伤害`, mine ? '#ff8a70' : '#6ab8ff', 1300); }
       else await banner(`${nm} 撤退了`, '#a0a0a0', 900);
     },
-    round: (ev) => { if (ev.withdraw && ev.withdraw !== hs) log(`<em>${name(battle.side[ev.withdraw].id)}军开始撤退</em>`); if (auto) { battle.aiCommands(hs); battle.aiTactic(hs); } drawTop(); drawConsole(); },
+    round: (ev) => {
+      if (ev.withdraw && !battle.isHuman(ev.withdraw)) log(`<em>${name(battle.side[ev.withdraw].id)}军开始撤退</em>`);
+      for (const s of ['a', 'd']) if (battle.isHuman(s) && getAuto(s)) { battle.aiCommands(s); battle.aiTactic(s); }
+      drawTop(); drawConsole();
+    },
   };
 
   // ---------- Duel ----------
@@ -360,10 +397,11 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
     // Face-off: a name plate with a live HP bar in each top corner keeps the diorama clear; the order console steps aside.
     // The bar is out of the officer's own 体力 cap (as the 人物志 and war-map bars are), not the 体力 he rode in with,
     // so a general already hurt in the 白兵 enters on a short bar (feedback: 书悦学英语@小红书).
-    const full = Object.fromEntries([hs, es].map((s) => { const X = duel.side[s]; return [s, Math.max(maxHp(X.o, X.id), X.hp, 1)]; }));
+    const primarySide = pvp ? 'a' : hs, otherSide = primarySide === 'a' ? 'd' : 'a';
+    const full = Object.fromEntries(['a', 'd'].map((s) => { const X = duel.side[s]; return [s, Math.max(maxHp(X.o, X.id), X.hp, 1)]; }));
     const card = (s) => {
       const X = duel.side[s], bar = h('i'), chip = h('u'), hp = h('em'), dface = h('div', { class: 'tq-dface' }, face(X.id, '', 'calm')), dfx = h('span', { class: 'tq-dfx' });
-      const el = h('div', { class: `tq-dcard ${s === hs ? 'me' : 'foe'} ${s === 'a' ? 'l' : 'r'} ${looks[s]}` },
+      const el = h('div', { class: `tq-dcard ${s === primarySide ? 'me' : 'foe'} ${s === 'a' ? 'l' : 'r'} ${looks[s]}` },
         dface,
         h('div', { class: 'tq-dinfo' }, h('b', {}, name(X.id)), h('small', {}, `武 ${X.o.war}　智 ${X.o.int}`), h('div', { class: 'tq-dbar' }, chip, bar), h('div', { class: 'tq-dfoot' }, hp, dfx)));
       // 骂倒 on this general: the badge with the actions it still lasts (core/skirmish.js curse), beside his 体力.
@@ -377,11 +415,11 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
       el.hit = () => { el.classList.remove('hit'); void el.offsetWidth; el.classList.add('hit'); };
       return el;
     };
-    const cards = { [hs]: card(hs), [es]: card(es) }, acts = h('div', { class: 'tq-duel-mid' }), dlog = h('div', { class: 'tq-dlog', 'aria-live': 'polite' });
+    const cards = { a: card('a'), d: card('d') }, acts = h('div', { class: 'tq-duel-mid' }), dlog = h('div', { class: 'tq-dlog', 'aria-live': 'polite' });
     const panel = h('div', { class: 'tq-duel' }, cards.a, h('div', { class: 'tq-duel-vs' }, '单挑'), cards.d, acts); // each plate on its rider's side
     root.append(panel);
     const say = (a) => {
-      const me = name(a.by), foe = name(a.by === duel.side[hs].id ? duel.side[es].id : duel.side[hs].id), mine = a.by === duel.side[hs].id;
+      const me = name(a.by), foe = name(a.by === duel.side.a.id ? duel.side.d.id : duel.side.a.id), mine = a.by === duel.side[primarySide].id;
       const verb = { attack: '攻击', feint: '牵制', desperate: '舍身', taunt: '骂倒', persuade: '说得', retreat: '退却', surrender: '降参' }[a.cmd];
       const what = a.cmd === 'surrender' ? `向${foe}投降` : a.cmd === 'taunt' ? (a.hit ? `成功，${foe}心神大乱` : '无效')
         : a.cmd === 'persuade' ? ['', '', `${foe}退出单挑`, '双方收兵', `${foe}投降`][a.out] || `${foe}不为所动`
@@ -402,93 +440,110 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
       persuade: '按双方智德、对手忠诚与体力判定：可能退出、收兵或投降（君主不降）；被骂倒期间不能用', taunt: '成功则对手数次出手内命中下降两成、命中后伤害加三成；用过后本场不能再用（被对手骂倒后恢复），被骂倒期间不能用', retreat: '尝试撤出单挑，失败会被追击',
       surrender: '向对手投降，成为俘虏；白兵战随之败北（君主不能投降）' };
     // Why a command is unavailable this action (the original greys out the 计略 submenu while a 骂倒 counter runs).
-    const blocked = (c) => (c === 'persuade' || c === 'taunt') && !duel.canScheme(hs) ? '受骂倒' : c === 'taunt' && !duel.canTaunt(hs) ? '已用过' : c === 'surrender' && !duel.canSurrender(hs) ? '君主不降' : null;
+    const blocked = (s, c) => (c === 'persuade' || c === 'taunt') && !duel.canScheme(s) ? '受骂倒' : c === 'taunt' && !duel.canTaunt(s) ? '已用过' : c === 'surrender' && !duel.canSurrender(s) ? '君主不降' : null;
     // 降参 cannot be taken back, so it asks first; 取消 returns to the same action's menu.
-    const confirmSurrender = () => new Promise((resolve) => {
-      const box = h('div', { class: 'tq-ask' }, h('p', {}, `${name(duel.side[hs].id)} 向 ${name(duel.side[es].id)} 投降？`, h('br'), h('small', {}, '投降后成为俘虏，本场白兵战败北。')),
+    const confirmSurrender = (s) => new Promise((resolve) => {
+      const fs = s === 'a' ? 'd' : 'a';
+      const box = h('div', { class: 'tq-ask' }, h('p', {}, `${name(duel.side[s].id)} 向 ${name(duel.side[fs].id)} 投降？`, h('br'), h('small', {}, '投降后成为俘虏，本场白兵战败北。')),
         h('div', {}, h('button', { class: 'tq-btn warn', onclick: () => { box.remove(); resolve(true); } }, '投降'), h('button', { class: 'tq-btn primary', onclick: () => { box.remove(); resolve(false); } }, '取消')));
       root.append(box);
     });
     // The 单挑 starts in the field's mode (自动 or not) and can be taken over or handed back at any time: the
     // switch only changes who picks our general's next command (playtest of 2026-10-30, T09).
-    let dAuto = auto, shown = null;
-    const toggle = () => h('button', { class: `tq-btn tq-dauto ${dAuto ? 'on' : ''}`, title: dAuto ? '改为亲自下令：从我方下一次出手起生效（T）' : '交给电脑按原版规则出手（T）',
-      'data-pad': 'y', onclick: () => setDAuto(!dAuto) }, PHONE ? (dAuto ? '自动中·接管' : '改自动') : dAuto ? '自动中 · 接管' : '亲自指挥 · 改自动', h('kbd', {}, 'T'));
+    const dAuto = { a: getAuto('a'), d: getAuto('d') };
+    let shown = null;
+    const isDuelHuman = (s) => s != null && duel.isHuman(s);
+    const activeAutoSide = () => (pvp ? (shown && isDuelHuman(shown) ? shown : 'a') : hs);
+    const toggle = () => {
+      const as = activeAutoSide(), on = dAuto[as];
+      return h('button', { class: `tq-btn tq-dauto ${on ? 'on' : ''}`, title: on ? '改为亲自下令：从本方下一次出手起生效（T）' : '交给电脑按原版规则出手（T）',
+        'data-pad': 'y', onclick: () => setDAuto(as, !on) }, PHONE ? (on ? '自动中·接管' : '改自动') : on ? `${pvp ? `${name(duel.side[as].id)}·` : ''}自动中 · 接管` : `${pvp ? `${name(duel.side[as].id)}·` : ''}亲自指挥 · 改自动`, h('kbd', {}, 'T'));
+    };
     const drawDuel = (t) => {
       shown = t;
-      for (const s of [hs, es]) { cards[s].classList.toggle('turn', s === t); cards[s].fx(); } // 骂倒's counter drops as the cursed side's action starts (core/skirmish.js next())
-      acts.replaceChildren(dlog, t === hs && !dAuto ? h('div', { class: 'tq-duel-acts' },
-        ...CMDS.map(([c, l, sub], i) => h('button', { class: `tq-btn dcmd ${c === 'attack' ? 'primary' : ''}`, disabled: !!blocked(c), title: `${c === 'attack' || c === 'feint' || c === 'desperate' ? atkTip(hs, c) : ''}${TIP[c]}（${i + 1}）`, onclick: () => pickCmd?.(c) },
-          h('span', {}, l, h('kbd', {}, i + 1)), h('small', {}, ...[blocked(c) || sub(hs)].flat()))),
-        // 资料 looks and comes back to this same menu, as in the original: no action and no draw of the dice.
-        profiles ? h('button', { class: 'tq-btn dcmd', title: '查看双方资料，不耗行动（8）', 'data-pad': 'x', onclick: () => showProfiles((s) => duel.side[s].hp) }, h('span', {}, '资料', h('kbd', {}, 8))) : null)
-        : h('div', { class: 'tq-hint' }, t == null ? '' : t === hs ? '自动应战…' : `${name(duel.side[es].id)} 出手…`), toggle());
+      if (pvp && t) syncSeatPad(t);
+      for (const s of ['a', 'd']) { cards[s].classList.toggle('turn', s === t); cards[s].fx(); } // 骂倒's counter drops as the cursed side's action starts (core/skirmish.js next())
+      const manual = isDuelHuman(t) && !dAuto[t];
+      acts.replaceChildren(
+        dlog,
+        pvp && manual ? h('div', { class: 'tq-pvp-bar' }, h('span', { class: `seat-pill ${t === 'a' ? 'att' : 'def'}` }, `${t === 'a' ? '攻方' : '守方'}出招：${name(duel.side[t].id)}`)) : null,
+        manual ? h('div', { class: 'tq-duel-acts' },
+          ...CMDS.map(([c, l, sub], i) => h('button', { class: `tq-btn dcmd ${c === 'attack' ? 'primary' : ''}`, disabled: !!blocked(t, c), title: `${c === 'attack' || c === 'feint' || c === 'desperate' ? atkTip(t, c) : ''}${TIP[c]}（${i + 1}）`, onclick: () => pickCmd?.(c) },
+            h('span', {}, l, h('kbd', {}, i + 1)), h('small', {}, ...[blocked(t, c) || sub(t)].flat()))),
+          // 资料 looks and comes back to this same menu, as in the original: no action and no draw of the dice.
+          profiles ? h('button', { class: 'tq-btn dcmd', title: '查看双方资料，不耗行动（8）', 'data-pad': 'x', onclick: () => showProfiles((s) => duel.side[s].hp) }, h('span', {}, '资料', h('kbd', {}, 8))) : null)
+          : h('div', { class: 'tq-hint' }, t == null ? '' : isDuelHuman(t) ? `${name(duel.side[t].id)} 自动应战…` : `${name(duel.side[t].id)} 出手…`),
+        toggle(),
+      );
       // The pad's focus on 攻击 (or the first it can do) as the menu comes up: it was drawn anew, and the focus went with the old one.
-      if (document.body.dataset.input === 'pad' && t === hs && !dAuto && !acts.contains(document.activeElement)) acts.querySelector('.dcmd.primary:not(:disabled), .dcmd:not(:disabled)')?.focus();
+      if (document.body.dataset.input === 'pad' && manual && !acts.contains(document.activeElement)) acts.querySelector('.dcmd.primary:not(:disabled), .dcmd:not(:disabled)')?.focus();
     };
     let pickCmd = null;
     // Handing over while our menu is up answers it with the AI's pick; taking over shows the menu at our next action.
-    const setDAuto = (on) => { dAuto = on; if (on && pickCmd) pickCmd(duel.aiCommand(hs)); else drawDuel(shown); };
+    const setDAuto = (s, on) => { dAuto[s] = on; if (on && pickCmd && shown === s) pickCmd(duel.aiCommand(s)); else drawDuel(shown); };
     const keys = (e) => {
       if (looking) return; // the 资料 is open: its own keys only
       const k = keyName(e);
-      if (k === 't') { e.preventDefault(); return setDAuto(!dAuto); } // not A: WASD pans
+      if (k === 't') { e.preventDefault(); const as = activeAutoSide(); return setDAuto(as, !dAuto[as]); } // not A: WASD pans
       if (k === '8' && pickCmd && profiles) { e.preventDefault(); return showProfiles((s) => duel.side[s].hp); }
-      const i = Number(k) - 1; if (pickCmd && CMDS[i] && !blocked(CMDS[i][0])) { e.preventDefault(); pickCmd(CMDS[i][0]); }
+      const i = Number(k) - 1; if (pickCmd && shown && CMDS[i] && !blocked(shown, CMDS[i][0])) { e.preventDefault(); pickCmd(CMDS[i][0]); }
     };
     addEventListener('keydown', keys);
-    cards[hs].sync(); cards[es].sync();
-    const sideOf = (id) => (duel.side[hs].id === id ? hs : es);
+    cards.a.sync(); cards.d.sync();
+    const sideOf = (id) => (duel.side.a.id === id ? 'a' : 'd');
     for (let t; (t = duel.next()); ) {
       drawDuel(t);
       let cmd;
-      if (t === hs && dAuto) await sleep(300); // taken over during this beat: the player still gets this action
-      if (t === hs && !dAuto) {
+      const humanSide = isDuelHuman(t);
+      if (humanSide && dAuto[t]) await sleep(300); // taken over during this beat: the player still gets this action
+      if (humanSide && !dAuto[t]) {
         for (;;) {
           cmd = await new Promise((r) => (pickCmd = r));
-          if (cmd !== 'surrender' || dAuto) break; // handed to the AI mid-menu: its pick stands
+          if (cmd !== 'surrender' || dAuto[t]) break; // handed to the AI mid-menu: its pick stands
           pickCmd = null; drawDuel(null);
-          if (await confirmSurrender()) break;
-          if (dAuto) { cmd = duel.aiCommand(t); break; }
+          if (await confirmSurrender(t)) break;
+          if (dAuto[t]) { cmd = duel.aiCommand(t); break; }
           drawDuel(t);
         }
-      } else { if (t !== hs) await sleep(300); cmd = duel.aiCommand(t); }
+      } else { if (!humanSide) await sleep(300); cmd = duel.aiCommand(t); }
       pickCmd = null; drawDuel(null); // no input until this action and its answer have played out
       // Settle once, then let the performance reveal old → new: each card moves on its contact event.
-      const before = { [hs]: duel.side[hs].hp, [es]: duel.side[es].hp };
+      const before = { a: duel.side.a.hp, d: duel.side.d.hp };
       const act = duel.act(t, cmd);
-      const after = { [hs]: duel.side[hs].hp, [es]: duel.side[es].hp };
-      const shown = { ...before };
-      const reveal = (id, dmg) => { const s = sideOf(id); shown[s] = Math.max(after[s], shown[s] - dmg); cards[s].show(shown[s]); if (dmg > 0) cards[s].hit(); };
-      await stage.view.act(act, { hp: { [duel.side[hs].id]: after[hs], [duel.side[es].id]: after[es] }, onHit: reveal, onSelf: reveal });
-      cards[hs].show(after[hs]); cards[es].show(after[es]);
+      const after = { a: duel.side.a.hp, d: duel.side.d.hp };
+      const shownHp = { ...before };
+      const reveal = (id, dmg) => { const s = sideOf(id); shownHp[s] = Math.max(after[s], shownHp[s] - dmg); cards[s].show(shownHp[s]); if (dmg > 0) cards[s].hit(); };
+      await stage.view.act(act, { hp: { [duel.side.a.id]: after.a, [duel.side.d.id]: after.d }, onHit: reveal, onSelf: reveal });
+      cards.a.show(after.a); cards.d.show(after.d);
       say(act);
-      for (const s of [hs, es]) { cards[s].mood(duel.curse?.[s] > 0 ? 'angry' : 'calm'); cards[s].fx(); } // 原版：被骂倒计数未消时怒容
+      for (const s of ['a', 'd']) { cards[s].mood(duel.curse?.[s] > 0 ? 'angry' : 'calm'); cards[s].fx(); } // 原版：被骂倒计数未消时怒容
       drawTop();
     }
     removeEventListener('keydown', keys);
+    if (pvp) syncSeatPad(cmdSide);
     drawDuel(null); await sleep(400);
     const end = battle.resolveDuel();
     const r = end.res;
     await stage.view.finish(r); // the fall (武将不战死 turns it into r.captured: core/tactical.js), the loser leaving, the winner's salute
-    const won = r.winner === S.id;
-    if (r.winner != null) cards[sideOf(r.winner) === hs ? es : hs].mood('grief'); // 原版败方「不甘心」用忧容
+    const won = pvp ? r.winner != null : r.winner === battle.side[hs].id;
+    if (r.winner != null) cards[sideOf(r.winner) === 'a' ? 'd' : 'a'].mood('grief'); // 原版败方「不甘心」用忧容
     // 原版：一方退却时，对手怒容喝止（bank 23 $BAF7，18:2A）
     if (r.retreated != null && r.winner != null) {
       cards[sideOf(r.winner)].mood('angry');
-      dlog.prepend(h('p', { class: sideOf(r.winner) === hs ? 'me' : 'foe', html: `<b>${name(r.winner)}</b>：站住！临阵脱逃，卑鄙！` }));
+      dlog.prepend(h('p', { class: sideOf(r.winner) === primarySide ? 'me' : 'foe', html: `<b>${name(r.winner)}</b>：站住！临阵脱逃，卑鄙！` }));
       await sleep(900);
     }
     const outcome = r.dead != null ? `${name(r.winner)} 斩 ${name(r.dead)}` : r.captured != null ? `${name(r.winner)} 擒 ${name(r.captured)}` : r.surrendered != null ? `${name(r.surrendered)} 投降` : r.retreated != null ? `${name(r.retreated)} 败走` : r.endSkirmish ? '双方收兵' : '单挑结束';
     const endSound = duelEndSound(r, won); if (endSound) audio.sfx(endSound);
-    await banner(outcome, won ? (looks[hs] === 'attacker' ? '#6ab8ff' : '#ff8a70') : '#a0a0a0');
+    const winSide = r.winner != null ? sideOf(r.winner) : primarySide;
+    await banner(outcome, won ? (looks[winSide] === 'attacker' ? '#6ab8ff' : '#ff8a70') : '#a0a0a0');
     // 原版：斩杀特定武将或君主后，胜者得到宝物，留在单挑画面上以讯息窗告知（core/tactical.js duelLoot）；
     // the duel's last line and buttons go first, so the window is the only thing on the bottom of the frame.
     if (r.loot) {
       acts.remove();
-      const e = D.equipment[r.loot.eq];
-      if (sideOf(r.loot.id) === hs) audio.sfx('sfx-income');
-      await message('得到宝物', `${name(r.loot.id)}<br>得到了${e.name}（${e.kind === 'weapon' ? `攻击 ${e.atk}` : `防御 ${e.dfn}`}）`, r.loot.id, sideOf(r.loot.id) === hs ? 'joy' : 'calm');
+      const e = D.equipment[r.loot.eq], lootMine = pvp || sideOf(r.loot.id) === hs;
+      if (lootMine) audio.sfx('sfx-income');
+      await message('得到宝物', `${name(r.loot.id)}<br>得到了${e.name}（${e.kind === 'weapon' ? `攻击 ${e.atk}` : `防御 ${e.dfn}`}）`, r.loot.id, lootMine ? 'joy' : 'calm');
     }
     panel.remove(); root.classList.remove('dueling'); con.inert = false; setTimeout(frame, 350);
     await stage.view.pullBack();
@@ -503,14 +558,26 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
   }
   async function answerTaunt(ev) {
     // Asked even under 自动: whether our general rides out is the player's call, never taken for them (T09).
+    const targetSide = ev.side === 'a' ? 'd' : 'a';
+    const targetGen = battle.side[targetSide];
+    const pvpTaunt = battle.isHuman(ev.side) && battle.isHuman(targetSide);
+    if (pvp && handoff && factions?.[targetSide] != null) await handoff(factions[targetSide], `${name(battle.side[ev.side].id)} 阵前挑发！`);
+    if (pvp) syncSeatPad(targetSide);
     const yes = await new Promise((resolve) => {
-      const box = h('div', { class: 'tq-ask' }, h('p', {}, `${name(battle.side[ev.side].id)} 向 ${name(S.id)} 发出挑战！`),
-        h('div', {}, h('button', { class: 'tq-btn primary', onclick: () => { box.remove(); resolve(true); } }, '应战'), h('button', { class: 'tq-btn', onclick: () => { box.remove(); resolve(false); } }, '拒绝')));
+      const box = h('div', { class: 'tq-ask' },
+        h('p', {}, `${name(battle.side[ev.side].id)} 向 ${name(targetGen.id)} 发出单挑战书！`, pvpTaunt ? [h('br'), h('small', {}, '若拒绝出战，本军将陷入「士气下降」（4回合攻击降低）')] : null),
+        h('div', {}, h('button', { class: 'tq-btn primary', onclick: () => { box.remove(); resolve(true); } }, '应战'), h('button', { class: 'tq-btn', onclick: () => { box.remove(); resolve(false); } }, pvpTaunt ? '拒绝（士气下降）' : '拒绝')));
       root.append(box);
     });
+    if (pvp) syncSeatPad(cmdSide);
     const r = battle.answerTaunt(yes);
     if (!r) return;
-    if (r.type === 'duel') await runDuel(); else log('拒绝了挑战');
+    if (r.type === 'duel') await runDuel();
+    else if (r.demoralized) {
+      view.retag?.(); drawTop(); drawConsole();
+      log(`<em>${name(targetGen.id)}怯战不出，全军士气下降（攻击 −${r.drop}，持续 4 回合）！</em>`);
+      await banner(`${name(targetGen.id)}怯战 · 士气下降`, '#ff5c6c', 1200);
+    } else log('拒绝了挑战');
   }
 
   // ---------- Loop ----------
@@ -518,20 +585,37 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
   drawTop(); drawConsole();
   // The console rises in with an animation; measure once it settles, and again on every resize.
   setTimeout(frame, 700); addEventListener('resize', frame);
-  log(log0 ?? `${name(S.id)}：${FORMATIONS[S.formation]}之阵`);
-  await banner('白兵战　开始', looks[hs] === 'attacker' ? '#6ab8ff' : '#ff8a70');
+  if (pvp) log(`${name(battle.side.a.id)}：${FORMATIONS[battle.side.a.formation]}之阵　vs　${log0 ?? `${name(battle.side.d.id)}：${FORMATIONS[battle.side.d.formation]}之阵`}`);
+  else log(log0 ?? `${name(battle.side[hs].id)}：${FORMATIONS[battle.side[hs].formation]}之阵`);
+  await banner('白兵战　开始', looks[pvp ? 'a' : hs] === 'attacker' ? '#6ab8ff' : '#ff8a70');
   if (paused) {
     opening = h('div', { class: 'tq-ask tq-start' },
-      // Phone: a short line, so the prompt keeps clear of the orders beside it (devblog #786 黑色风车; src/phone.css .tq-start)
-      PHONE ? h('p', {}, '两军列阵完毕', choosing ? null : h('small', {}, `（${name(S.id)}守城）`), h('br'), h('small', {}, '可先下令、施展战术'))
-        : h('p', {}, '两军列阵完毕', choosing ? null : h('small', {}, `（${name(S.id)}守城，用城池阵）`), h('br'), h('small', {}, '可先下达将令、施展战术（施展战术不会开始交战），准备好后开始交战。'), h('br'), h('small', {}, '暂停时或按住 Alt 可看各队兵数。')),
-      h('div', {}, h('button', { class: 'tq-btn primary arming', 'data-pad': 'start', onclick: (e) => begin(e) }, '开始交战', h('kbd', {}, '空格'))));
+      pvp ? h('p', {}, '两军列阵完毕', h('br'), h('small', {}, roundMode ? `回合下令模式：先由攻方（${name(battle.side.a.id)}）设定将令与战术，再交守方确认后开战` : '双人交战：可随时按 Tab 切换控台或按空格触发「下令暂停」'))
+        // Phone: a short line, so the prompt keeps clear of the orders beside it (devblog #786 黑色风车; src/phone.css .tq-start)
+        : PHONE ? h('p', {}, '两军列阵完毕', choosing ? null : h('small', {}, `（${name(battle.side[hs].id)}守城）`), h('br'), h('small', {}, '可先下令、施展战术'))
+        : h('p', {}, '两军列阵完毕', choosing ? null : h('small', {}, `（${name(battle.side[hs].id)}守城，用城池阵）`), h('br'), h('small', {}, '可先下达将令、施展战术（施展战术不会开始交战），准备好后开始交战。'), h('br'), h('small', {}, '暂停时或按住 Alt 可看各队兵数。')),
+      h('div', {}, h('button', { class: 'tq-btn primary arming', 'data-pad': 'start', onclick: (e) => {
+        if (pvp && roundMode && roundStep === 0 && cmdSide === 'a') {
+          if (!fresh(e)) return;
+          roundStep = 1; switchCmdSide('d');
+          const p = opening?.querySelector('p'); if (p) p.innerHTML = `守方（${name(battle.side.d.id)}）请设定将令与战术，确认后开始交战`;
+          const b = opening?.querySelector('button');
+          if (b) { b.textContent = '开始交战'; b.classList.add('arming'); setTimeout(() => b.classList.remove('arming'), GUARD); }
+          markStage();
+          return;
+        }
+        roundStep = 0; if (pvp) switchCmdSide('a');
+        begin(e);
+      } }, pvp && roundMode ? '攻方下令完毕 · 交守方' : '开始交战', pvp && roundMode ? null : h('kbd', {}, '空格'))));
     root.append(opening);
     markStage(); // the press that deployed, held or repeated, does not start the fight (D32 §7, §9.1)
     setTimeout(() => opening?.querySelector('.arming')?.classList.remove('arming'), GUARD);
   }
-  // Space pauses / resumes outside the 单挑 (where the number keys pick commands) and any dialog.
+  // Space pauses / resumes outside the 单挑 (where the number keys pick commands) and any dialog; Tab toggles PvP command side.
   const spaceKey = (e) => {
+    if (pvp && e.key === 'Tab' && !looking && !battle.over && !battle.duel && !e.target.closest?.('input, textarea')) {
+      e.preventDefault(); switchCmdSide(cmdSide === 'a' ? 'd' : 'a'); return;
+    }
     if (e.code !== 'Space' || looking || (battle.over && !acting) || battle.duel || root.querySelector('.tq-ask:not(.tq-start)') || e.target.closest?.('input, textarea')) return;
     e.preventDefault(); document.activeElement?.blur?.(); // a focused button would also take the Space as a click
     if (!begun) return begin(e); // before the fight: only a new press starts it
@@ -563,11 +647,16 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
   pauseClock = (on) => { if (on === pauseHeld) return; pauseHeld = on; on ? stop() : go(); };
   if (paused) pauseClock(true);
   const off = async (p) => { stop(); try { await p; } finally { go(); } };
-  const beatWait = async (ms) => { const end = performance.now() + ms; while (!paused && !queued && !battle.over && performance.now() < end) await sleep(Math.min(30, end - performance.now())); };
+  const hasQueued = () => !!(queuedBy.a || queuedBy.d);
+  const beatWait = async (ms) => { const end = performance.now() + ms; while (!paused && !hasQueued() && !battle.over && performance.now() < end) await sleep(Math.min(30, end - performance.now())); };
   while (!battle.over) {
     // a tactic cast while paused, or a 单挑, plays out in full; the field holds again after it if the battle is still paused
     if (battle.duel) { view.hold?.(false); await off(runDuel()); detail(); continue; }
-    if (queued) { const id = queued; queued = null; view.hold?.(false); await off(useTactic(id)); detail(); continue; }
+    if (hasQueued() && (!pvp || !roundMode || !paused)) {
+      // Canonical ['a', 'd'] order when both sides queued a tactic before unpausing.
+      const qs = queuedBy.a ? 'a' : 'd', id = queuedBy[qs]; queuedBy[qs] = null;
+      view.hold?.(false); await off(useTactic(qs, id)); detail(); continue;
+    }
     if (paused) { await new Promise((r) => (wake = r)); continue; }
     const ev = battle.step();
     if (ev?.type === 'tactic') { await off((async () => { await announce(ev); if (ev.ask) await answerTaunt(ev); })()); drawTop(); drawConsole(); continue; }
@@ -584,6 +673,9 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
       share = Math.max(0.2, acted / slots); acted = 0;
       roundAt = performance.now(); if (holds) heldAt = roundAt;
       slots = Math.max(1, battle.queue.length);
+      if (pvp && roundMode && !battle.over && !(autoBy.a && autoBy.d)) {
+        roundStep = 0; switchCmdSide('a'); setPaused(true);
+      }
     } else if (ev.type !== 'idle') {
       acted++;
       const used = t0 - roundAt;
@@ -613,7 +705,8 @@ export async function runTactical({ battle, hs, looks, troopLooks = {}, view, du
     h('button', { class: 'tq-btn primary', onclick: () => done?.() }, '返回战场'));
   con.inert = true; // The orders fade out under the result and must leave keyboard and pad navigation.
   root.append(sum);
-  let done; await new Promise((r) => { done = r; setTimeout(r, auto ? 2500 : 60000); });
+  let done; await new Promise((r) => { done = r; setTimeout(r, (pvp ? autoBy.a && autoBy.d : getAuto()) ? 2500 : 60000); });
+  if (pvp) pad?.setSeatPad?.(null);
   root.remove(); removeEventListener('resize', frame); view.setInsets?.(0, 0);
   return res;
 }

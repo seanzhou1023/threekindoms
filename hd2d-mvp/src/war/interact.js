@@ -11,7 +11,8 @@ import { UNTIL_HIT } from '../core/batch.js';
 import { genericArt } from '../core/pack.js';
 
 export function makeInteract(wv) {
-  const { field, audio, ui, human, scene, terr, inside, views, removeGone, mark, clearMarks, clearPreview, cursor, frameCast, keepInView, unframeCast } = wv;
+  const { field, audio, ui, scene, terr, inside, views, removeGone, mark, clearMarks, clearPreview, cursor, frameCast, keepInView, unframeCast } = wv;
+  const ms = () => wv.mySide();
   // --- Interaction state ---
   // peek: an enemy clicked while one of ours is selected — his particulars show, ours stays selected, and beside
   // him stands the 攻击 prompt when he can be struck (playtest of 2026-10-31, F02: a click meant to look at an
@@ -25,7 +26,7 @@ export function makeInteract(wv) {
       if (this.deploying) return 'deploying';
       if (this.busy) return 'busy';
       const u = this.sel;
-      if (!u || u.gone || u.side !== human) return u || this.peek ? 'peek' : 'idle';
+      if (!u || u.gone || u.side !== ms()) return u || this.peek ? 'peek' : 'idle';
       return stepOf();
     },
   };
@@ -33,7 +34,7 @@ export function makeInteract(wv) {
   const stepOf = () => (st.strike ? 'strike' : st.atkList ? 'attacks' : st.confirm ? 'confirm' : st.cast != null ? 'targets' : st.menu ? 'strats' : 'cmds');
   const sideLabel = (s) => `${factionName(field.g, field.faction(s))}军`;
   function hud() {
-    const mine = human || 'att', foe = mine === 'att' ? 'def' : 'att';
+    const human = ms(), mine = human || 'att', foe = mine === 'att' ? 'def' : 'att';
     ui.warHud({
       day: field.day, max: MAX_DAY, myTurn: field.turn === human, deploying: st.deploying, canUndo: !!st.last, city: cityName(field.war.city),
       me: { name: sideLabel(mine), pool: field.pool[mine], rice: field.chest(mine).rice, gold: field.chest(mine).gold, troops: field.troops(mine), role: mine === 'att' ? '攻' : '守' },
@@ -43,7 +44,7 @@ export function makeInteract(wv) {
   // The foe's card: shown while a 攻击 or 计略 is being asked about him, else for the enemy the pointer is on, and
   // only with one of ours selected. Hover calls it on every move, so it redraws only when the foe changes.
   function compareTarget() {
-    const u = st.sel;
+    const human = ms(), u = st.sel;
     if (!u || u.gone || u.side !== human || st.deploying || field.over) return null;
     const t = st.ask ?? st.peek;
     if (t && !t.gone) return t;
@@ -61,8 +62,9 @@ export function makeInteract(wv) {
   // them, and his commands offer 再施, the same 计略 again (devblog #70 希洛-唯, #175). He stays selected after a cast (play.js castOn,
   // 2026-11-14), so it is offered at once; the cast it starts is confirmed like any other, so a second click cannot cast twice by mistake.
   const lastCast = new Map();
-  const recastOf = (u) => { const l = u?.side === human ? lastCast.get(u) : null; return l && field.strategies(u).some((x) => x.id === l.id) ? l : null; };
+  const recastOf = (u) => { const l = u?.side === ms() ? lastCast.get(u) : null; return l && field.strategies(u).some((x) => x.id === l.id) ? l : null; };
   function showOptions() {
+    const human = ms();
     clearMarks(); clearPreview();
     const u = st.sel;
     if (st.cast == null && !st.busy) unframeCast(); // the target choice is over (cast, cancelled, another general picked): the view as it was
@@ -87,13 +89,13 @@ export function makeInteract(wv) {
   }
   function select(u) { st.sel = u; st.peek = null; st.menu = false; st.confirm = null; st.ask = null; st.strike = null; st.atkList = false; showOptions(); }
   // The enemies he may strike now, beside him (攻击, D32 §6): the 攻击 command lists them when there is more than one.
-  const attackTargets = (u) => (u && !u.gone && u.side === human && field.turn === human && !field.over && field.pool[human] >= ATTACK_COST ? field.adjacentEnemies(u).filter((t) => attackable(u, t)) : []);
+  const attackTargets = (u) => { const human = ms(); return (u && !u.gone && u.side === human && field.turn === human && !field.over && field.pool[human] >= ATTACK_COST ? field.adjacentEnemies(u).filter((t) => attackable(u, t)) : []); };
   const attackRows = (u) => attackTargets(u).map((t) => ({ u: t, o: field.O(t.id), ground: TERRAIN_NAME[field.terr(t.x, t.y)], commander: !!t.commander }));
   // What the 攻击 confirmation states, read off the board only (no battle is made and nothing is drawn before it is given):
   // the 白兵's ground (the struck one's cell, as Field.attack takes it), whether he holds a castle (he stands in its formation;
   // ours is chosen as ever), whether he is the enemy's 总大将, and the mobility left after it.
   function strikeInfo() {
-    const s = st.strike; if (!s) return null;
+    const human = ms(), s = st.strike; if (!s) return null;
     const left = field.pool[human] - ATTACK_COST, T = field.terr(s.t.x, s.t.y); // as Field.attack reads it
     return { t: s.t, cost: ATTACK_COST, pool: field.pool[human], left, attacks: Math.max(0, Math.floor(left / ATTACK_COST)), ground: TERRAIN_NAME[T], castle: T === CASTLE, commander: !!s.t.commander, entering: !!s.entering, from: s.from };
   }
@@ -101,12 +103,12 @@ export function makeInteract(wv) {
   // n: how many times in a row (羽之@devblog, 2026-11-18; src/core/batch.js castRun), 1 to max = the pool ÷ the cost; the left and the
   // attacks are for all n. until: 虚兵, 笼络, 连环, 奇门遁甲, whose n is "at most, the first that takes ends it". No count for 十面埋伏.
   function confirmInfo() {
-    const c = st.confirm; if (!c) return null;
+    const human = ms(), c = st.confirm; if (!c) return null;
     const S = STRATS[c.id], chance = c.t ? field.odds(c.u, c.id, c.t) : null, max = runMax(c.id), n = Math.min(c.n ?? 1, max), left = field.pool[human] - S.cost * n;
     return { id: c.id, name: S.name, t: c.t, cost: S.cost, pool: field.pool[human], left, attacks: Math.max(0, Math.floor(left / ATTACK_COST)), chance, loyalty: c.t && c.id === 8 ? field.O(c.t.id).loyalty : null,
       n, max, until: UNTIL_HIT.includes(c.id) };
   }
-  const runMax = (id) => (id === 11 ? 1 : Math.max(1, Math.floor(field.pool[human] / STRATS[id].cost)));
+  const runMax = (id) => (id === 11 ? 1 : Math.max(1, Math.floor(field.pool[ms()] / STRATS[id].cost)));
   // The count in the confirmation: by d (← →, − ＋, the pad's left and right) or to v (最多); nothing else changes, nothing is spent.
   function runCount(d, v = null) {
     const c = st.confirm; if (!c || st.busy) return false;
@@ -117,7 +119,7 @@ export function makeInteract(wv) {
   // The generals the 计略 in hand may be cast on, likeliest first then nearest, for the list beside the caster (feedback of
   // 2026-11-09, 张沐镕@bilibili: a target at 全景 was a 28×20 px cell): { name, target, rows: [{ u, o, chance, commander }] }, or null.
   function castTargets() {
-    const u = st.sel, id = st.cast;
+    const human = ms(), u = st.sel, id = st.cast;
     if (id == null || !u || u.gone || u.side !== human || field.turn !== human || field.over) return null;
     const rows = field.alive.filter((e) => field.legal(u, id, e)).map((e) => ({ u: e, o: field.O(e.id), chance: field.odds(u, id, e), dist: field.dist(u, e), commander: !!e.commander, last: lastCast.get(u)?.t === e }))
       .sort((a, b) => b.chance - a.chance || a.dist - b.dist);
@@ -125,18 +127,20 @@ export function makeInteract(wv) {
   }
   // The target under the pointer or the pad's cursor, lit in the panel's list (app.js warHot).
   const hot = (c) => { const e = c && (st.cast != null || st.atkList || st.strike) && st.sel ? field.unitAt(c.x, c.y) : null; ui.warHot?.(e && (st.cast != null ? field.legal(st.sel, st.cast, e) : attackable(st.sel, e)) ? e.id : null); };
-  const attackable = (a, t) => !!(a && t && a.side === human && t.side !== human && !a.gone && !t.gone && field.turn === human && field.pool[human] >= ATTACK_COST && field.adjacentEnemies(a).includes(t));
+  const attackable = (a, t) => { const human = ms(); return !!(a && t && a.side === human && t.side !== human && !a.gone && !t.gone && field.turn === human && field.pool[human] >= ATTACK_COST && field.adjacentEnemies(a).includes(t)); };
   // Whether u may cast this 计略 on someone now (the same check Field.cast makes before it runs).
   const castable = (u, id) => id === 11 ? field.canCast(u, 11, null) : field.side(u.side === 'att' ? 'def' : 'att').some((e) => field.canCast(u, id, e));
 
-  const inRect = (x, y) => wv.rect && x >= wv.rect[0] && x <= wv.rect[1] && y >= wv.rect[2] && y <= wv.rect[3];
+  const rectNow = () => wv.rectOf?.(ms()) ?? wv.rect;
+  const inRect = (x, y) => { const r = rectNow(); return r && x >= r[0] && x <= r[1] && y >= r[2] && y <= r[3]; };
   function showDeploy() {
+    const r = rectNow();
     clearMarks();
-    for (let y = wv.rect[2]; y <= wv.rect[3]; y++) for (let x = wv.rect[0]; x <= wv.rect[1]; x++) if (inside(x, y) && !field.unitAt(x, y)) mark(x, y, 'deploy');
+    if (r) for (let y = r[2]; y <= r[3]; y++) for (let x = r[0]; x <= r[1]; x++) if (inside(x, y) && !field.unitAt(x, y)) mark(x, y, 'deploy');
     ui.warUnit(st.sel ? { u: st.sel, o: field.O(st.sel.id), mine: true, deploying: true, strategies: [] } : null);
   }
   function deployClick(x, y) {
-    const u = field.unitAt(x, y);
+    const human = ms(), u = field.unitAt(x, y);
     if (u && u.side === human) { st.sel = u; return showDeploy(); }
     if (!u && st.sel && inRect(x, y)) { const s = st.sel; s.x = x; s.y = y; audio.sfx('sfx-step'); showDeploy(); wv.moveAlong(s, [[x, y]], { perCell: 240, follow: false, face: 'foes' }); }
   }
@@ -144,6 +148,7 @@ export function makeInteract(wv) {
   function finishDeploy() { if (!st.deploying) return; st.deploying = false; clearMarks(); st.sel = null; wv.endDeploy?.(); }
   // e: the input that made the click (a pointer release, a key, nothing for the pad or a script), for src/commitguard.js.
   async function clickCell(x, y, e) {
+    const human = ms();
     if (st.deploying) return deployClick(x, y);
     if (st.busy || field.over || field.turn !== human) return;
     const u = field.unitAt(x, y);
@@ -238,7 +243,7 @@ export function makeInteract(wv) {
     const res = field.attack(a, s.t);
     await wv.playAttack(a, s.t, res); hud();
     st.strike = null; st.ask = null;
-    st.busy = false; if (a.gone || a.side !== human) st.sel = null; showOptions(); stage(); wv.check(); // back on the map: the input that closed the report acts on nothing here (D32 §9.3)
+    st.busy = false; if (a.gone || a.side !== ms()) st.sel = null; showOptions(); stage(); wv.check(); // back on the map: the input that closed the report acts on nothing here (D32 §9.3)
   }
   // Esc / right click / 取消: puts away the 攻击 prompt, else leaves the 计略 target choice, else lets go of the selected
   // general, so his commands and card are put away (feedback R05, 2026-11-02). Spends nothing.
@@ -259,11 +264,11 @@ export function makeInteract(wv) {
   }
   // 计略: the list of his 计略 opens in the action panel (app.js warUnit); Esc, or a click on the map, puts it away.
   function openStrategies() {
-    const u = st.sel; if (!u || u.gone || u.side !== human || st.busy || field.turn !== human || field.over) return;
+    const human = ms(), u = st.sel; if (!u || u.gone || u.side !== human || st.busy || field.turn !== human || field.over) return;
     st.peek = null; st.menu = true; st.chosen = null; stage(); showOptions();
   }
   function chooseStrategy(id) {
-    const u = st.sel; if (!u || st.busy || field.turn !== human) return;
+    const human = ms(), u = st.sel; if (!u || st.busy || field.turn !== human) return;
     st.menu = false;
     if (!castable(u, id)) return refuse(u, id);
     if (id === 11) return askCast(u, 11, null);
@@ -275,6 +280,7 @@ export function makeInteract(wv) {
   // the hit chance and the mobility it costs. The field is held while asking; 取消 spends nothing and goes
   // back to choosing a target for the same 计略 (十面埋伏, which has none, back to the unit's options).
   function refuse(u, id) {
+    const human = ms();
     st.cast = null;
     ui.log(field.pool[human] < STRATS[id].cost ? `机动力不足，无法施展${STRATS[id].name}（需 ${STRATS[id].cost}，剩 ${field.pool[human]}）` : `${name(u.id)}现在无法施展${STRATS[id].name}`);
     showOptions();
@@ -291,7 +297,7 @@ export function makeInteract(wv) {
   // The cast, on the panel's 确认, Enter, the pad's confirm or a second click on the same target. It goes ahead only on a new
   // input (src/commitguard.js) and if the 计略 can still be cast on that same target; otherwise nothing is spent.
   function commitCast(e) {
-    const c = st.confirm; if (!c || st.busy || field.over || field.turn !== human) return false;
+    const human = ms(), c = st.confirm; if (!c || st.busy || field.over || field.turn !== human) return false;
     if (!fresh(e)) return false;
     st.confirm = null; st.ask = null; st.cast = null;
     if (c.u.gone || !field.canCast(c.u, c.id, c.t)) { refuse(c.u, c.id); return false; }
@@ -300,7 +306,7 @@ export function makeInteract(wv) {
   }
   // Undo rides back along the same route, a little quicker than the way out, facing the way he rides, and stands as he stood before.
   async function undo() {
-    const l = st.last; if (!l || st.busy || st.confirm || st.strike || field.turn !== human) return;
+    const human = ms(), l = st.last; if (!l || st.busy || st.confirm || st.strike || field.turn !== human) return;
     l.u.x = l.x; l.u.y = l.y; field.pool[human] += l.spent; st.last = null;
     ui.log(`撤销 ${name(l.u.id)} 的移动，退还机动力 ${l.spent}`); hud();
     wv.lock();
@@ -311,6 +317,7 @@ export function makeInteract(wv) {
   // unit it was opened for: whatever is selected by then, and whether the move is still legal, is checked
   // here rather than trusted.
   function retreat(city, u = st.sel, { held = false } = {}) {
+    const human = ms();
     if (!u || u.gone || u.side !== human || (st.busy && !held) || field.over || field.turn !== human || !field.retreatTargets(u).includes(city)) return false;
     field.retreat(u, city); ui.log(`${name(u.id)} 退往${cityName(city)}`); removeGone(); st.sel = null; showOptions(); hud(); wv.check();
     return true;
@@ -319,6 +326,7 @@ export function makeInteract(wv) {
   function hold(on) { st.busy = on; if (on) clearPreview(); }
   // `held`: called from the shop dialog, which holds the field itself while it is open.
   function shop(u, eq, { held = false } = {}) {
+    const human = ms();
     if (!u || u.gone || u.side !== human || (st.busy && !held) || field.over || field.turn !== human) return;
     const before = genericArt('', field.O(u.id).weapon), res = field.buyEquip(u, eq);
     ui.log(res.ok ? res.msg : `${name(u.id)}：${res.msg}`);
@@ -328,7 +336,7 @@ export function makeInteract(wv) {
     if (st.sel === u) showOptions(); st.flash = false;
   }
   function service(kind, q) {
-    const u = st.sel; if (!u || u.gone || u.side !== human || st.busy || field.over || field.turn !== human) return;
+    const human = ms(), u = st.sel; if (!u || u.gone || u.side !== human || st.busy || field.over || field.turn !== human) return;
     // The original takes the 50 gold from a general at full HP too and heals 0 (research/war-maps-movement-evidence.md §5);
     // the rules keep that, the view does not offer it (feedback R03, 2026-11-02).
     if (kind === 'hospital' && field.O(u.id).hp >= maxHp(field.O(u.id))) { ui.log(`${name(u.id)}体力已满，无需治疗`); return; }

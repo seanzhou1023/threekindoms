@@ -15,7 +15,7 @@ export function makeUnits(wv) {
   const { field, human, sprites, scene, camera, sun, wx, wz, topY, r, vsigns, LANDMARK_KEEP } = wv;
   // --- Units: a star officer rides in his own strip; anyone else as his side's general, the player's side
   // blue-green, the enemy red (the tags and the see-through silhouettes keep the sides' colours either way). ---
-  const look = (side) => (side === human || (!human && side === 'att') ? 'attacker' : 'defender');
+  const look = (side) => (human === 'both' ? (side === 'att' ? 'attacker' : 'defender') : side === human || (!human && side === 'att') ? 'attacker' : 'defender');
   const views = new Map();
   // A general stands FIGURE cells tall, and never wider than a cell (a horse's reach or a banner would spill over
   // the neighbour): one whose opaque width in the first frame comes out wider is scaled down whole.

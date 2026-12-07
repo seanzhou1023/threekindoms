@@ -130,7 +130,7 @@ export function makePlay(wv) {
     const rank = (lu) => (order.includes(lu.id) ? order.indexOf(lu.id) : order.length);
     for (const lu of takeLevelUps(field.g).sort((x, y) => rank(x) - rank(y))) {
       const u = field.units.find((x) => x.id === lu.id), v = u && views.get(u), o = field.O(lu.id);
-      if (!u || u.side !== human || u.gone || o.status === DEAD) continue;
+      if (!u || !field.isHuman(u.side) || u.gone || o.status === DEAD) continue;
       if (v) {
         focusOn(u);
         const at = v.g.position.clone(); at.y += 0.8; levelUp(scene, at);
@@ -202,7 +202,9 @@ export function makePlay(wv) {
   }
 
   // 布阵 (6.7 §6.5): the human side may move each unit to any free cell inside its rectangle, any terrain.
-  const rect = human ? (human === 'att' ? field.dep.attacker_rect : field.dep.defender_rect) : null;
+  const rectOf = (s) => (s === 'att' ? field.dep.attacker_rect : s === 'def' ? field.dep.defender_rect : null);
+  wv.rectOf = rectOf;
+  const rect = human && human !== 'both' ? rectOf(human) : null;
   // n: times in a row from the one confirmation (羽之@devblog, 2026-11-18): src/core/batch.js castRun casts them, each the rules'
   // own cast, and they are shown as one (playRun). One time is the cast as it has always been, shown as ever.
   async function castOn(u, id, t, n = 1) {
@@ -218,7 +220,7 @@ export function makePlay(wv) {
     // as it was before the choice (showOptions → unframeCast). Esc steps back as ever; 再施 (X) still brings the choice back.
     // The input that closed the result acts on nothing here (stage()); he is let go only if he left the field or the war is over.
     st.busy = false;
-    if (u.gone || field.over || field.turn !== human) st.sel = null;
+    if (u.gone || field.over || field.turn !== wv.mySide()) st.sel = null;
     else if (id !== 11 && castable(u, id)) { st.cast = id; st.peek = null; }
     stage(); showOptions(); hud(); check();
   }
@@ -264,11 +266,12 @@ export function makePlay(wv) {
   }
   async function playStrategy(u, t, id, res) {
     if (res.steps) return playRun(u, t, id, res);
+    const ms = wv.mySide(), secretAmbush = human === 'both' && id === 11;
     const name0 = STRATS[id].name;
-    ui.log(`${name(u.id)} 施展<strong>${name0}</strong>${t ? `→${name(t.id)}` : ''}`);
+    if (!secretAmbush) ui.log(`${name(u.id)} 施展<strong>${name0}</strong>${t ? `→${name(t.id)}` : ''}`);
     const cue = () => { if (!audio.cue(STRAT_CUE[id])) audio.sfx('sfx-horn'); }; // its phrase, then the war theme from the top (T13)
     // The player has just picked the target on the view he has and keeps it; an enemy's 计略 is shown to him (devblog #96, 2026-11-03).
-    if (u.side !== human) focusOn(t || u);
+    if (u.side !== ms) focusOn(t || u);
     // The original's beats (src/pace.js): the cast animation names the 计略 and plays its phrase, then a window
     // tells what it did while the effect lands on the board, then the board has the rest of the 3.48 s. Without
     // the picture (演出 off) a banner stands in for the cast.
@@ -277,7 +280,7 @@ export function makePlay(wv) {
     const t0 = performance.now(); // the window and the board keep the original's time after the show, however long it ran
     // The face the original's window wears (bank 12 $AACD / $AAE5, bank 13 $C0B6 / $C0C0): the player's caster, 喜 when
     // it works and 忧 when it fails; an enemy's 计略 is told by the one it was aimed at, the other way round.
-    const mine = u.side === human, who = mine ? u.id : t?.id ?? res.hits?.[0]?.u.id ?? null;
+    const mine = u.side === ms, who = mine ? u.id : t?.id ?? res.hits?.[0]?.u.id ?? null;
     const told = ui.stratResult?.(name0, res.hit ? res.lines.join('<br>') : mine ? '计略失败了，非常抱歉。' : `${name0}失败了。`, who, res.hit === mine ? 'joy' : 'grief');
     const v = t && views.get(t);
     if (v && res.hit) {
@@ -290,7 +293,7 @@ export function makePlay(wv) {
     const lost = new Map();
     for (const h of res.hits) if (h.hp || h.rice || h.soldiers) lost.set(h.u, [...(lost.get(h.u) ?? []), h.hp ? `体−${-h.hp}` : h.rice ? `米−${-h.rice}` : `−${-h.soldiers}`]);
     for (const [v, l] of lost) lossNum(v, 0, { text: l.join('　'), hold: 1600 });
-    for (const l of res.lines) ui.log(`　${l}`);
+    if (!secretAmbush) for (const l of res.lines) ui.log(`　${l}`);
     for (const h of res.hits) if (views.get(h.u)) wv.tag(h.u);
     if (res.hit) for (const [x, vw] of views) if (!x.gone && vw.g.parent && x.stop > 0) wv.tag(x); // 虚兵 / 连环 hold with no loss to report: their tags say so now
     if (id === 8 && res.hit && t) { drop(views.get(t).g); views.delete(t); addUnit(t); }
@@ -305,7 +308,8 @@ export function makePlay(wv) {
   // The 退却 and the village's shop and clinic cost nothing, but at 0 the original gives no chance for them either.
   function check() {
     if (field.over) { if (wv.done) { const d = wv.done; wv.done = null; clearMarks(); setTimeout(() => d(field.over), 900); } return; }
-    if (human && field.turn === human && field.pool[human] <= 0 && wv.endHuman && !st.busy) { ui.log('机动力用尽，本日行动结束'); endTurn(); }
+    const ms = wv.mySide();
+    if (ms && field.turn === ms && field.pool[ms] <= 0 && wv.endHuman && !st.busy) { ui.log('机动力用尽，本日行动结束'); endTurn(); }
   }
 
   // The AI takes its turn one cell at a time, unit after unit (the original dispatcher, 10 frames a cell).
@@ -351,8 +355,26 @@ export function makePlay(wv) {
   }
   // Drives both sides until the war ends; the human side waits for endTurn().
   wv.endHuman = undefined;
+  async function deployOne(side) {
+    wv.deploySide = side;
+    if (ctx.onTurnHandoff) await ctx.onTurnHandoff(side, 'deploy');
+    st.deploying = true; hud(); ui.deploy?.(true);
+    const first = field.side(side)[0]; if (first) { focusOn(first); st.sel = first; }
+    showDeploy();
+    await new Promise((res) => (wv.endDeploy = res));
+  }
   async function loop() {
-    if (human && rect && !field.resumed) { // a suspended war taken up again (src/core/suspend.js) was deployed before it stopped
+    if (human === 'both' && !field.resumed) {
+      const defDefault = new Map(field.side('def').map((u) => [u, [u.x, u.y]]));
+      if (rectOf('def')) await deployOne('def');
+      const defStaged = new Map(field.side('def').map((u) => [u, [u.x, u.y]]));
+      // Reset defender to default positions so attacker cannot peek at defender's custom rearrangement during 布阵.
+      for (const [u, [x, y]] of defDefault) { u.x = x; u.y = y; place(u); }
+      if (rectOf('att')) await deployOne('att');
+      wv.deploySide = null; ui.deploy?.(false);
+      for (const [u, [x, y]] of defStaged) { u.x = x; u.y = y; place(u); }
+      for (const u of field.alive) wv.faceFoes(u);
+    } else if (human && rect && !field.resumed) { // a suspended war taken up again (src/core/suspend.js) was deployed before it stopped
       st.deploying = true; hud(); ui.deploy?.(true);
       const first = field.side(human)[0]; if (first) { focusOn(first); st.sel = first; }
       showDeploy();
@@ -361,11 +383,13 @@ export function makePlay(wv) {
       for (const u of field.alive) wv.faceFoes(u); // both armies as they now stand (a placing ride may still be settling)
     }
     while (!field.over) {
-      if (field.turn === human) {
-        ui.log(`—— 第${field.day}日 ${sideLabel(human)}行动 ——`); // silent, as in the original (D43: no war-start phrase each day)
+      if (field.isHuman(field.turn)) {
+        const curSide = field.turn;
+        if (ctx.onTurnHandoff) { select(null); hud(); await ctx.onTurnHandoff(curSide, 'turn'); }
+        ui.log(`—— 第${field.day}日 ${sideLabel(curSide)}行动 ——`); // silent, as in the original (D43: no war-start phrase each day)
         // The camera turns to the commander but no one is selected: with him selected, a click that missed another
         // general landed on an empty cell in his reach and marched him off (player feedback, 2026-11-03).
-        const first = field.side(human).find((u) => u.commander) || field.side(human)[0];
+        const first = field.side(curSide).find((u) => u.commander) || field.side(curSide)[0];
         if (first) focusOn(first);
         select(null);
         hud(); stage(); // our day begins: a key held through the enemy's turn (or a report closed on it) does not end it (src/commitguard.js)
@@ -380,6 +404,6 @@ export function makePlay(wv) {
     }
     check();
   }
-  function endTurn() { if (st.busy || st.confirm || st.strike || field.turn !== human || !wv.endHuman) return; st.peek = null; const f = wv.endHuman; wv.endHuman = null; f(); }
-  return { lock, faceToward, pose, moveAlong, burst, lossNum, tellLevelUps, qimenBeat, lunge, recoil, playAttack, rect, castOn, playStrategy, playRun, check, aiSide, loop, endTurn };
+  function endTurn() { const ms = wv.mySide(); if (st.busy || st.confirm || st.strike || field.turn !== ms || !wv.endHuman) return; st.peek = null; const f = wv.endHuman; wv.endHuman = null; f(); }
+  return { lock, faceToward, pose, moveAlong, burst, lossNum, tellLevelUps, qimenBeat, lunge, recoil, playAttack, rect, rectOf, castOn, playStrategy, playRun, check, aiSide, loop, endTurn };
 }
