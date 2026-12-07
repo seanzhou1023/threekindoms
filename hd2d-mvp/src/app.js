@@ -4796,7 +4796,7 @@ async function cutInOnline(field, tacMsg) {
     });
     cine.hidden = false; cine.className = 'enter'; cineFlash();
     restore(); setMode(back); await sleep(240); cine.hidden = true; document.body.classList.remove('cine'); audio.playBgm('bgm-battle'); music = false;
-  } finally { restore(); if (music) audio.playBgm('bgm-battle'); }
+  } finally { restore(); if (music) audio.playBgm('bgm-battle'); if (!cine.hidden && war) { cine.hidden = true; document.body.classList.remove('cine'); setMode(war); } }
 }
 
 async function runOnlineFieldWar(openMsg) {
@@ -4849,7 +4849,7 @@ async function runOnlineFieldWar(openMsg) {
     await fade(true);
     clear(); document.body.dataset.screen = 'war';
     warFlat = nextWarFlat();
-    await Promise.all([loadOfficerSprites([...w.att.ids, ...w.def.ids]), warFlat ? null : loadWarGround(w.city, g.month)]);
+    await Promise.all([loadOfficerSprites([...w.att.ids, ...w.def.ids]), warFlat ? null : loadWarGround(g.month, w.city).catch((e) => console.warn('war ground', e))]);
     const ui = warUi(field);
     war = createWarView({
       T, audio, ui, sprites, flat: warFlat,
@@ -4897,10 +4897,17 @@ async function runOnlineFieldWar(openMsg) {
     strategy.refresh(g); sel = w.city; strategy.select(w.city); strategy.focusCity(w.city);
     audio.playBgm('bgm-strategy'); hud();
     await fade(false);
+  } catch (err) {
+    // Never leave the screen black (both players were, 2026-12-06): back to the map, where the status bar's 观战 opens the war again.
+    console.error('runOnlineFieldWar:', err);
+    try { warNav?.dispose(); warNav = null; warRoster?.dispose(); warRoster = null; war?.dispose?.(); } catch {}
+    war = null; document.body.classList.remove('cine'); $('#cine').hidden = true;
+    document.body.dataset.screen = 'strategy'; setMode(strategy); strategy.refresh(g); hud();
+    await fade(false);
+    toast('<em>战场画面出错，已返回大地图；可点顶部「观战」重新进入这场战斗</em>', 6000);
   } finally {
     for (const u of unsubs) u();
-    online.inWarRun = false;
-    online.leaveSpectate = null;
+    if (online) { online.inWarRun = false; online.leaveSpectate = null; }
   }
 }
 

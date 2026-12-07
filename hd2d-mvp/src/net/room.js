@@ -786,16 +786,23 @@ export class RoomHost {
         const to = Number(msg.to), t = g.cities[to];
         if (!t || !G.roads(cid).includes(to) || t.faction === f) return { ok: false, error: '目标城池不可进攻' };
         if (t.faction !== G.NONE && g.factions[f].alliance[t.faction] > 0) return { ok: false, error: '与该势力有同盟' };
+        // The host trusts nothing it is sent: the officers must be this city's (at most 10), the commander one of them, and the
+        // gold and rice no more than the city holds (a rice of 500 from a city of 280 left it at −220, 2026-12-06).
+        const ids = [...new Set((Array.isArray(msg.ids) ? msg.ids : []).map(Number))].filter((id) => c.officers.includes(id)).slice(0, 10);
+        if (!ids.length) return { ok: false, error: '没有可出阵的武将' };
+        const commander = ids.includes(Number(msg.commander)) ? Number(msg.commander) : ids[0];
+        const gold = Math.max(0, Math.min(c.gold, Math.floor(Number(msg.gold) || 0)));
+        const rice = Math.max(0, Math.min(c.rice, Math.floor(Number(msg.rice) || 0)));
         g.books = Math.max(0, g.books - 1);
         if (t.faction === G.NONE && !t.officers.length) {
-          occupyEmpty(g, { from: cid, to, ids: msg.ids, gold: msg.gold, rice: msg.rice });
+          occupyEmpty(g, { from: cid, to, ids, gold, rice });
           this._broadcastState('occupy', { occupied: to, by: f });
           this._checkTurnDone(f);
           return { ok: true, emptyOccupied: true };
         }
         clearTimeout(this.turnTimer); // pause strategic timer while war is fought
         this.turnDeadline = null;
-        const w = setupWar(g, { from: cid, to, ids: msg.ids, commander: msg.commander, gold: msg.gold, rice: msg.rice });
+        const w = setupWar(g, { from: cid, to, ids, commander, gold, rice });
         const humanSide = G.isHuman(g, w.defender) ? 'both' : 'att';
         await this._runOnlineWar(w, humanSide);
         this._resetTurnTimer?.();
