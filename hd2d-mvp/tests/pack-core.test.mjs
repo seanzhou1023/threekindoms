@@ -246,3 +246,32 @@ test('the author\'s checker: the shipped packs pass, a seat in the sea or on a r
   assert.ok(jp.some((w) => w.includes('江户') && w.includes('"style"')), jp.join(' | '));
   assert.ok(!st.some((w) => w.includes('"style"') && !w.includes('博多')) && st.some((w) => w.includes('博多') && w.includes('"style"')), st.join(' | '));
 });
+
+// A new officer goes into an original city's 搜索 queue or an original house's 自动出仕 queue by year (core/pack.js byYear). Both
+// are taken from the head, which waits for his year (game.js queueHead; the AI's search stops at the first entry not yet due), so
+// one put at the end behind an original of a later year could not come out before that one: a 190 officer in 长安 waited for 钟会
+// (209). A pack's own city keeps its author's order, which he can set (its search list, then the rest as written).
+test('a new officer goes into an original search or join queue by year; a pack city keeps its author\'s order', () => {
+  const add = [
+    { name: '甲', like: '程普', appear: 'search', city: '长安', year: 190 },
+    { name: '乙', like: '程普', appear: 'search', city: '长安', year: 209 },
+    { name: '丙', like: '程普', appear: 'join', faction: '曹操', year: 190 },
+  ];
+  const { data: D, errors } = merge({ meta: SAMPLE.meta, officers: { add } }), N = BASE.officers.length;
+  assert.deepEqual(errors, []);
+  const names = (q) => q.map((id) => D.officers[id].name);
+  assert.deepEqual(names(D.search_table['8']), ['宋宪', '史涣', '甲', '雷薄', '吕虔', '纪灵', '王忠', '邓艾', '钟会', '乙']);
+  assert.deepEqual(names(D.join_table['2']), ['丙', ...BASE.join_table['2'].map((id) => BASE.officers[id].name)]);
+  // In 190, once the two ahead of him are out, 甲 heads 长安's queue and is due; 丙 heads 曹操's.
+  G.setData(structuredClone(D));
+  const g = G.newGame(4, 0, 1);
+  g.year = 190;
+  for (const id of D.search_table['8'].slice(0, 2)) g.officers[id].status = G.SERVING;
+  assert.deepEqual(G.queueHead(g, G.searchQueue(8)), { id: N + 0, ready: true });
+  assert.deepEqual(G.queueHead(g, G.joinQueue(2)), { id: N + 2, ready: true });
+  G.setData(structuredClone(BASE));
+  // 会稽 is the pack's own: 甲 of 189, not in its search list, comes after 西施 of 190 who is.
+  const own = edit((p) => { p.cities.add[0].search = ['西施']; p.officers.add.push({ name: '甲', like: '程普', appear: 'search', city: '会稽', year: 189 }); });
+  assert.deepEqual(own.errors, []);
+  assert.deepEqual(own.data.search_table['30'].map((id) => own.data.officers[id].name), ['西施', '甲']);
+});
