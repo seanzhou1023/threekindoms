@@ -170,6 +170,8 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
         client: activeClient,
         hubs: activeHubs,
         lanUrls,
+        via: joinedVia, // 'both' (公网房间码) | 'ws' (局域网直连): the in-game status bar shows the code or the address
+        joinedUrl,
         cleanup: cleanupAll,
       });
     }
@@ -456,19 +458,23 @@ export async function openOnlineLobby({ root, clear, sysButtons, figure, avatar,
   });
 }
 
-// Mounts a compact live status bar at the bottom-left / top of the strategy screen during Online Multiplayer:
-// shows Room Code, Turn Countdown, Offline Seat Takeover (for Host), Live `观战` button, and `退出联机`.
+// The online status in the strategy screen's top bar (it used to float at the bottom, over the command dock): the room code
+// or, for a 局域网直连 room, the address; whose turn and the countdown; an offline seat's takeover (host); 观战; 退出联机.
+// It lives in the top bar, so the HUD's layout (placeStrategyHud) makes room for it at any window size.
 export function createOnlineStatusBar(session, { factionName, cityName, onLeave }) {
   const { client } = session;
   const el = h('div', { class: 'mp-online-bar' });
   let tickT = 0;
+  const lan = session.via === 'ws';
+  const where = () => (lan ? (session.host ? session.lanUrls?.[0] : session.joinedUrl) || '' : client.roomCode);
 
   const update = () => {
-    const g = client.g;
-    if (!g || document.body.dataset.screen !== 'strategy') {
+    const g = client.g, bar = document.querySelector('.topbar');
+    if (!g || document.body.dataset.screen !== 'strategy' || !bar) {
       el.hidden = true;
       return;
     }
+    if (el.parentNode !== bar) bar.append(el);
     el.hidden = false;
     const myF = client.myFaction;
     const myTurn = myF != null && g.current === myF && !client.liveWar;
@@ -477,8 +483,9 @@ export function createOnlineStatusBar(session, { factionName, cityName, onLeave 
     const lw = client.liveWar;
     const canSpectate = lw && myF !== lw.attacker && myF !== lw.defender;
 
-    el.replaceChildren(
-      h('span', { class: 'mp-pill code', title: '点击复制房间码', onclick: () => navigator.clipboard?.writeText(client.roomCode).then(() => toast(`<strong>房间码：${client.roomCode}</strong>`, 1800), () => {}) }, `联机 ${client.roomCode}`),
+    // (DOM replaceChildren writes a null out as the text "null": the absent pills are left out, not passed)
+    el.replaceChildren(...[
+      h('span', { class: 'mp-pill code', title: lan ? '点击复制直连地址' : '点击复制房间码', onclick: () => navigator.clipboard?.writeText(where()).then(() => toast(`<strong>${lan ? '地址' : '房间码'}：${where()}</strong>`, 1800), () => {}) }, lan ? `局域网 ${where()}` : `联机 ${client.roomCode}`),
       h('span', { class: `mp-pill ${myTurn ? 'mine' : ''}` },
         myF == null ? '观战视角' : myTurn ? '轮到您执政' : g.current != null ? `等待 ${factionName(g.current)} 行动…` : '回合结算中'),
       leftSec != null ? h('span', { class: `mp-pill timer ${leftSec <= 15 ? 'warn' : ''}` }, `剩余 ${leftSec}s`) : null,
@@ -499,10 +506,9 @@ export function createOnlineStatusBar(session, { factionName, cityName, onLeave 
           }
         },
       }, '退出联机'),
-    );
+    ].filter(Boolean));
   };
 
-  document.body.append(el);
   tickT = setInterval(update, 1000);
   const unsubs = [
     client.on('STATE_SYNC', update),

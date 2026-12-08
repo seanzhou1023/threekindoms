@@ -1536,12 +1536,8 @@ body.picking .record-hints { opacity: .55; }
 .mp-chat { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 110px; }
 .mp-chat-log { flex: 1; max-height: 120px; overflow-y: auto; font-size: 13px; line-height: 1.45; }
 .mp-chat-log p { margin: 2px 0; }
-.mp-online-bar {
-  position: fixed; left: 50%; bottom: 6px; transform: translateX(-50%); z-index: 26;
-  display: flex; align-items: center; gap: 8px; padding: 4px 12px; border-radius: 999px;
-  background: rgba(14, 12, 10, 0.88); border: 1px solid rgba(216, 168, 80, 0.45);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55); font-size: 13px; pointer-events: auto;
-}
+/* In the strategy top bar (src/net/online_ui.js createOnlineStatusBar), so the HUD makes room for it: never over the command dock. */
+.mp-online-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
 .mp-online-bar[hidden] { display: none; }
 .mp-pill { padding: 2px 8px; border-radius: 999px; color: var(--dim); background: rgba(255, 255, 255, 0.06); white-space: nowrap; }
 .mp-pill.code { color: #ffe599; font-weight: 700; letter-spacing: 1px; cursor: pointer; }

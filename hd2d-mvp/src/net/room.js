@@ -212,7 +212,8 @@ export class RoomHost {
         resolve(val);
       };
       const timer = timeoutMs > 0 ? setTimeout(() => done(fallback), timeoutMs) : 0;
-      const entry = { promptId, memberId: member.id, faction: member.faction, payload: { ...payload, promptId, deadline }, fallback, resolve: done, timer };
+      // ttl: how long the room waits, for the asked screen to close its dialog in time (its clock need not agree with deadline's)
+      const entry = { promptId, memberId: member.id, faction: member.faction, payload: { ...payload, promptId, deadline, ttl: timeoutMs > 0 ? timeoutMs : null }, fallback, resolve: done, timer };
       this.pendingPrompts.set(promptId, entry);
       member.peer.send({ type: 'ASK_PROMPT', prompt: entry.payload });
     });
@@ -857,6 +858,16 @@ export class RoomHost {
     }
   }
 
+  // A command the room did not take (the day ended under it, a click on a board the screen held stale): the sender's screen,
+  // locked while it waited for the ride it asked for, takes the board as it stands and is free again (it stayed locked until
+  // the next day).
+  _warReject(member, op) {
+    const ctx = this.warCtx;
+    if (!ctx || !member?.peer) return;
+    const side = this._warSideOfMember(member, ctx.w);
+    member.peer.send({ type: 'WAR_EVENT', kind: 'reject', op, turnDeadline: ctx.turnDeadline, proj: projectWar(ctx.field, side, { deploying: ctx.deploying, defaultPos: ctx.defaultPos }) });
+  }
+
   async _runOnlineWar(w, humanSide) {
     const g = this.g;
     const startSoldiers = Object.fromEntries([...w.att.ids, ...w.def.ids].map((id) => [id, g.officers[id].soldiers]));
@@ -968,6 +979,7 @@ export class RoomHost {
     if (field.isHuman(winSide) && winnerQueue(res).length > 10) {
       const defPick = defaultPlacement(g, w, res, winSide);
       if (defPick) {
+        this._broadcastWarEvent('settling', { side: winSide }); // the other screen is told why the war has not closed yet
         const wm = await this._askFaction(field.faction(winSide), { kind: 'war_settle', side: winSide, w: structuredClone(w), res: structuredClone(res), excludeCities: [] }, 30000, defPick);
         res.placements[winSide] = wm || defPick;
         for (const cid of Object.values(res.placements[winSide])) {
@@ -980,6 +992,7 @@ export class RoomHost {
       if (loseOpts.length) {
         const defPick = defaultPlacement(g, w, res, loseSide, claimedNeutrals);
         if (defPick) {
+          this._broadcastWarEvent('settling', { side: loseSide });
           const lm = await this._askFaction(field.faction(loseSide), { kind: 'war_settle', side: loseSide, w: structuredClone(w), res: structuredClone(res), excludeCities: [...claimedNeutrals] }, 30000, defPick);
           res.placements[loseSide] = lm || defPick;
         }
@@ -1069,16 +1082,18 @@ export class RoomHost {
     }
 
     if (field.over) { this._checkWarTurnAutoEnd(side); return; }
-    if (ctx.deploying || ctx.busy || this.tacticalCtx || field.turn !== side) return;
+    // The commands whose screen locks until the room answers (src/war/interact.js): one not taken is answered all the same.
+    const reject = () => { if (['move', 'attack', 'cast', 'undo'].includes(msg.op)) this._warReject(member, msg.op); };
+    if (ctx.deploying || ctx.busy || this.tacticalCtx || field.turn !== side) return reject();
     ctx.armWarTimer?.();
 
     switch (msg.op) {
       case 'move': {
         const u = field.units.find((q) => q.id === msg.id && q.side === side && !q.gone);
-        if (!u) return;
+        if (!u) return reject();
         const reach = field.reach(u);
         const key = `${msg.x},${msg.y}`;
-        if (!reach.dist.has(key) || (msg.x === u.x && msg.y === u.y)) return;
+        if (!reach.dist.has(key) || (msg.x === u.x && msg.y === u.y)) return reject();
         const spent = reach.dist.get(key), path = field.path(reach, msg.x, msg.y);
         const prev = { u, x: u.x, y: u.y, spent, path };
         ctx.busy = true;
@@ -1094,7 +1109,7 @@ export class RoomHost {
       }
       case 'undo': {
         const l = ctx.lastMove;
-        if (!l || l.u.side !== side || l.u.gone) return;
+        if (!l || l.u.side !== side || l.u.gone) return reject();
         ctx.lastMove = null;
         l.u.x = l.x; l.u.y = l.y; field.pool[side] += l.spent;
         const backPath = [...l.path.slice(0, -1).reverse(), [l.x, l.y]];
@@ -1105,7 +1120,7 @@ export class RoomHost {
         const u = field.units.find((q) => q.id === msg.id && q.side === side && !q.gone);
         const stratId = Number(msg.stratId);
         const t = stratId === 11 ? null : field.units.find((q) => q.id === msg.targetId && !q.gone);
-        if (!u || !STRATS[stratId] || !field.canCast(u, stratId, t)) return;
+        if (!u || !STRATS[stratId] || !field.canCast(u, stratId, t)) return reject();
         ctx.busy = true; ctx.lastMove = null;
         const maxN = stratId === 11 ? 1 : Math.max(1, Math.floor(field.pool[side] / STRATS[stratId].cost));
         const n = Math.max(1, Math.min(maxN, Number(msg.n) || 1));
@@ -1150,7 +1165,7 @@ export class RoomHost {
       case 'attack': {
         const a = field.units.find((q) => q.id === msg.attId && q.side === side && !q.gone);
         const d = field.units.find((q) => q.id === msg.defId && q.side !== side && !q.gone);
-        if (!a || !d || field.pool[side] < ATTACK_COST || !field.adjacentEnemies(a).includes(d)) return;
+        if (!a || !d || field.pool[side] < ATTACK_COST || !field.adjacentEnemies(a).includes(d)) return reject();
         ctx.busy = true; ctx.lastMove = null;
         await this._executeFieldAttack(a, d);
         ctx.busy = false;

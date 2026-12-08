@@ -105,12 +105,15 @@ export function restyleArt(el = document) {
 // forced: a decision the player must make — Esc and a click on the backdrop do not dismiss it.
 // focus(box): the control the keys start on (the choice made last time, say) instead of the dialog itself. A held Enter or Space
 // never presses anything in a dialog, so starting on a button does not let a key held from the dialog before run through this one.
-export function modal(title, build, { wide = false, light = false, label = '', forced = false, focus = null } = {}) {
+// auto (ms): the dialog closes by itself that long after it opens, resolving autoValue (a function: called then), as a room's
+// online dialogs must when the room stops waiting for them (src/net/room.js).
+export function modal(title, build, { wide = false, light = false, label = '', forced = false, focus = null, auto = 0, autoValue = null } = {}) {
   return new Promise((resolve) => {
     // Keyboard: the dialog itself takes the focus (not its 确定, which an Enter held through the messages before it
     // would press), Tab cycles inside it, and the focus goes back where it was when it closes.
     const before = document.activeElement;
-    const close = (v) => { shade.remove(); removeEventListener('keydown', esc); if (before?.isConnected) before.focus?.({ preventScroll: true }); resolve(v); };
+    const close = (v) => { clearTimeout(timer); shade.remove(); removeEventListener('keydown', esc); if (before?.isConnected) before.focus?.({ preventScroll: true }); resolve(v); };
+    const timer = auto > 0 ? setTimeout(() => { if (shade.isConnected) close(typeof autoValue === 'function' ? autoValue() : autoValue); }, auto) : 0;
     const esc = (e) => {
       if (shade !== layer().lastElementChild) return; // only the topmost one
       if (e.key === 'Escape' && !forced) close(null);

@@ -14,7 +14,7 @@ import { castRun } from '../core/batch.js';
 import { genericArt } from '../core/pack.js';
 
 export function makePlay(wv) {
-  const { ctx, field, audio, ui, human, scene, wx, wz, topY, terr, views, place, removeGone, drop, addUnit, FIGURE, clearMarks, view, focusOn, followPoint,
+  const { ctx, field, audio, ui, human, scene, wx, wz, topY, terr, views, place, removeGone, drop, addUnit, FIGURE, mark, clearMarks, view, focusOn, followPoint,
     st, hud, sideLabel, showOptions, select, lastCast, showDeploy, refuse, castable } = wv;
   // While the field plays something out, the unit panel's commands are greyed: a menu opened then would act on
   // a pool and a board that are about to change.
@@ -439,6 +439,9 @@ export function makePlay(wv) {
         break;
       case 'turn_start': {
         syncFromProjection(msg.proj);
+        // Every general stands where the room has him as a day begins: a ride this screen missed (an event it could not play)
+        // left his figure behind, and so did every ride after it (2026-12-06: our own rides stayed put on our screen).
+        for (const u of field.alive) { const v = views.get(u); if (v && (Math.abs(v.g.position.x - wx(u.x)) > 0.01 || Math.abs(v.g.position.z - wz(u.y)) > 0.01)) place(u); }
         ui.log(`—— 第${field.day}日 ${sideLabel(field.turn)}行动 ——`);
         const first = field.side(field.turn).find((u) => u.commander) || field.side(field.turn)[0];
         if (first) focusOn(first);
@@ -578,6 +581,15 @@ export function makePlay(wv) {
         }
         for (const u of field.alive) if (views.get(u)) wv.tag(u);
         hud();
+        break;
+      }
+      // The room did not take our command (src/net/room.js _warReject): the board as it has it, and the screen unlocked.
+      case 'reject': {
+        syncFromProjection(msg.proj);
+        for (const u of field.alive) { if (views.get(u)) { place(u); wv.tag(u); } }
+        clearMarks(); st.last = null; st.busy = false;
+        if (st.sel && (st.sel.gone || st.sel.side !== ms)) st.sel = null;
+        showOptions(); hud();
         break;
       }
     }

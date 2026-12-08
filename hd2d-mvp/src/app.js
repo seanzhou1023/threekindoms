@@ -3545,7 +3545,9 @@ async function fieldWar(w, humanSide, { after = { kind: humanSide === 'def' ? 'd
 // neighbouring own / ownerless cities or 下野 (never the ruler). A human winner gets the same menu only when
 // survivors and prisoners outnumber the battle city's 10 places (`$D2E1`: up to 10 go in directly), with
 // the battle city first. With nowhere to go there is no menu: the ruler is lost and the rest scatter (`$CDB8`).
-async function settleMenu(w, res, side, excludeCities = null) {
+// ttl (online): how long the room waits for the answer. The menu closes itself a moment before with the choices as they stand,
+// as the room would take its own default then and leave the menu up, answering nothing, over the result and the map.
+async function settleMenu(w, res, side, excludeCities = null, ttl = null) {
   const lost = res.loser === side, f = side === 'att' ? w.attacker : w.defender, queue = lost ? loserQueue(res) : winnerQueue(res);
   const heldSet = new Set(side === 'att' ? res.captured.byAtt : res.captured.byDef);
   const rawOpts = retreatOptions(g, w, f).filter((c) => !excludeCities?.has(c));
@@ -3554,6 +3556,7 @@ async function settleMenu(w, res, side, excludeCities = null) {
   const base = Object.fromEntries(opts.map((n) => [n, (n === w.city ? 0 : g.cities[n].officers.length) + res.retreated.filter((x) => x.city === n).length]));
   if (!opts.some((n) => base[n] < 10)) return null; // every road leads to a full city: the no-retreat rule applies
   const pick = {}, used = { ...base };
+  let valid = true; // what 确定 would allow: the menu closing itself (ttl) sends the choices only then, else the room's default
   const order = [...opts].sort((a, b) => (b === w.city) - (a === w.city) || (b === w.from) - (a === w.from) || (g.cities[b].faction === f) - (g.cities[a].faction === f) || base[a] - base[b]);
   for (const id of queue) { const n = order.find((c) => used[c] < 10); pick[id] = n ?? (G.isRuler(g, id) ? order[0] : 'ronin'); if (n != null) used[n]++; }
   const cmd = lost && res.retreated.find((x) => x.id === w[res.loser].ids[0]);
@@ -3568,6 +3571,7 @@ async function settleMenu(w, res, side, excludeCities = null) {
       sum.replaceChildren(...opts.map((c) => h('span', { class: n[c] > 10 || (c === w.city && bare) ? 'over' : '' }, `${cityName(c)} ${n[c]}/10`)));
       warn.textContent = bare ? `${cityName(w.city)}须至少留一人驻守` : opts.some((c) => n[c] > 10) ? '有城市超过10人' : '';
       ok.disabled = bare || opts.some((c) => n[c] > 10);
+      valid = !ok.disabled;
     };
     const rows = queue.map((id) => h('div', { class: 'lrow settle' }, avatar(id, lost ? 'grief' : 'joy'),
       h('span', { class: 'nm' }, name(id), G.isRuler(g, id) ? h('em', {}, '君主') : heldSet.has(id) ? h('em', {}, '俘') : null), h('span', { class: 'tr' }, `兵 ${g.officers[id].soldiers}`),
@@ -3578,7 +3582,7 @@ async function settleMenu(w, res, side, excludeCities = null) {
     // The 10-a-city cap reads off each city's N/10 below.
     const hint = lost ? `${cmd ? `总大将已退往${cityName(cmd.city)}。` : ''}为战场上的武将选择退路。` : '为其余武将与俘虏选择去处。';
     return [h('p', { class: 'hint' }, hint), h('div', { class: 'ledger me' }, ...rows), sum, h('div', { class: 'foot' }, warn, ok)];
-  }, { label: '战后安置', forced: true }); // like the original's menu (B does not leave it), only 确定 ends it
+  }, { label: '战后安置', forced: true, ...(ttl ? { auto: Math.max(1000, ttl - 1500), autoValue: () => (valid ? pick : null) } : {}) }); // like the original's menu (B does not leave it), only 确定 ends it (online: or the room's wait)
 }
 
 // 铁铺 / 战场武器店: weapons and armour in their own tables, each with its stat set against what he
@@ -4823,7 +4827,9 @@ async function runOnlineFieldWar(openMsg) {
     _resolveDeployDone: () => { netCtx.deploying = false; resolveDeployDone?.(); },
   };
 
-  let eventChain = Promise.resolve();
+  // Events wait for the war's screen: those that came while it was loading (the other side ready, a quick deploy) were lost.
+  let warReady;
+  let eventChain = new Promise((r) => { warReady = r; });
   let leftSpectate = false;
   online.leaveSpectate = () => {
     if (mySide != null) return;
@@ -4835,6 +4841,8 @@ async function runOnlineFieldWar(openMsg) {
 
   const unsubs = [
     client.on('WAR_EVENT', (ev) => {
+      // The war is over and the other side is placing its generals (src/net/room.js): say why the result has not come yet.
+      if (ev.kind === 'settling' && ev.side !== mySide) toast(`<strong>战事已分胜负，等待${factionName(ev.side === 'att' ? w.attacker : w.defender)}安置武将……</strong>`, 4000);
       eventChain = eventChain.then(() => war?.playOnlineEvent?.(ev)).catch((err) => console.error('online war event:', err));
     }),
     client.on('TACTICAL_OPEN', (tm) => {
@@ -4846,6 +4854,15 @@ async function runOnlineFieldWar(openMsg) {
   ];
 
   try {
+    // A war opening (not one joined under way): 出阵's phrase and its window, as the local game has them — the attacker's
+    // commander marching out, the struck city's governor bringing the news to the defender. The room opened the war the moment
+    // the attacker sent his army, so his phrase was cut at its first note and the defender heard none (2026-12-06).
+    if (mySide && field.day <= 1 && field.turn === 'att') {
+      if (!audio.cueing) audio.cue('cue-sortie'); // the attacker's may still be playing from his 出阵 picture
+      const troops = w.att.ids.reduce((a, id) => a + (g.officers[id]?.soldiers || 0), 0), gov = w.def.ids[0] ?? null;
+      if (mySide === 'att') await message('出阵', `${name(w.att.ids[0])}率${w.att.ids.length}将，向${cityName(w.city)}进军！`, w.att.ids[0], 'angry', { auto: 3500 });
+      else await message('敌军来袭', `大事不好！${factionName(w.attacker)}军${w.att.ids.length}将由${name(w.att.ids[0])}统率，合计兵力 ${troops}，自${cityName(w.from)}来攻${cityName(w.city)}！${gov != null ? `<br>${name(gov)}率军守城。` : ''}`, gov, 'angry', { auto: 3500 });
+    }
     await fade(true);
     clear(); document.body.dataset.screen = 'war';
     warFlat = nextWarFlat();
@@ -4862,6 +4879,7 @@ async function runOnlineFieldWar(openMsg) {
     terrainPinned = false; terrainView();
     threatPinned = !war.flat && readFlag(PREF.threat); threatHeld = false; threatView();
     setMode(war); audio.playBgm('bgm-battle');
+    warReady();
     await fade(false);
     await banner(`${cityName(w.city)}之战`, colorOf(w.attacker));
 
@@ -5039,7 +5057,7 @@ async function beginOnline(session) {
           const picked = await pickOfficers(g, '选择继承者', pr.cands, { forced: true });
           client.answerPrompt(pr.promptId, picked?.[0] ?? pr.cands[0]);
         } else if (pr.kind === 'war_settle') {
-          const pick = await settleMenu(pr.w, pr.res, pr.side, new Set(pr.excludeCities || []));
+          const pick = await settleMenu(pr.w, pr.res, pr.side, new Set(pr.excludeCities || []), pr.ttl);
           client.answerPrompt(pr.promptId, pick);
         }
       }).catch(() => {});
