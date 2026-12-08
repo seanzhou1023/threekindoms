@@ -16,6 +16,9 @@ const json = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 const base = withBaseMap(json(path.join(MVP, 'data/game-data.json')), json(path.join(MVP, 'data/base-map.json')));
 const REGIONS_DIR = path.join(MVP, 'assets/ai/sandtable/regions');
 const regionIndex = fs.existsSync(path.join(REGIONS_DIR, 'index.json')) ? json(path.join(REGIONS_DIR, 'index.json')) : {};
+// The painted cast a new officer may wear with `art` (core/pack.js FIRST_CAST_ART), as the game reads it (game.js loadCast).
+const CAST_FILE = path.join(MVP, 'assets/ai/cast.json');
+export const cast = fs.existsSync(CAST_FILE) ? json(CAST_FILE) : {};
 // A town's half footprint by tier (tools/blender_sandtable.py SIZE): its whole model must stand on land.
 const HALF = { capital: 0.58, major: 0.45, county: 0.34, pass: 0.43 };
 const toX = (lon) => (lon - 111.5) * 0.9, toZ = (lat) => -(lat - 31.5); // src/worldmap.js
@@ -55,7 +58,7 @@ export function checkPack(dir) {
   const extra = fs.readdirSync(dir).filter((f) => !['pack.json', ...PACK_FILES, 'README.md'].includes(f));
   if (extra.length) warnings.push(`游戏不会读这些文件：${extra.join('、')}`);
   if (pack.meta?.id !== id) errors.push(`pack.json 的 id「${pack.meta?.id}」与文件夹名「${id}」不一致`);
-  const { data, errors: bad } = mergePack(base, pack, { regions: regionIndex });
+  const { data, errors: bad } = mergePack(base, pack, { regions: regionIndex, cast });
   errors.push(...bad);
   if (!data) return { errors, warnings };
   // Geography: on land, the whole footprint, on a board the pack may use.
@@ -81,24 +84,29 @@ export function checkPack(dir) {
     }
     if (hills.size) warnings.push(`城 ${c.name}：贴着沙盘上的${[...hills].join('、')}，城墙会和山体穿插，最好挪到平地上`);
   }
-  // Pictures: a borrowed officer without his own painted portrait falls back to 阿会喃's; say so.
+  // Pictures: an officer whose portrait was never painted (a borrowed one, or one of the cast whose files are missing) falls back
+  // to 阿会喃's; say so.
   const portraits = new Set((fs.existsSync(path.join(MVP, 'assets/ai/portraits/index.json')) ? json(path.join(MVP, 'assets/ai/portraits/index.json')) : []).map(Number));
-  for (const o of data.officers.slice(base.officers.length)) if (!portraits.has(o.art)) warnings.push(`武将 ${o.name}：借用的 ${base.officers[o.art].name} 没有画好的头像，会显示默认头像`);
+  const castName = new Map(Object.entries(cast).map(([n, v]) => [v, n]));
+  for (const o of data.officers.slice(base.officers.length)) {
+    if (portraits.has(o.art)) continue;
+    warnings.push(`武将 ${o.name}：${castName.has(o.art) ? `名录里的「${castName.get(o.art)}」（${o.art}）` : `借用的 ${base.officers[o.art].name}`}没有画好的头像，会显示默认头像`);
+  }
   // A woman general's look draws her 单挑 moves for one weapon class; the officer's own weapon (his rules) is not changed by it.
   for (const o of data.officers.slice(base.officers.length)) {
     const cls = o.look && HEROINE_LOOKS[o.look];
     if (cls && weaponClassOf(o.weapon) !== cls) warnings.push(`武将 ${o.name}：外观 ${o.look} 在单挑里用${{ sword: '剑', blade: '刀', spear: '枪' }[cls]}，兵器却是${base.equipment[o.weapon].name}；想对上的话写 "weapon"（剑 0–7、刀 8–15、枪 16–23）`);
   }
-  return { errors, warnings, data };
+  return { errors, warnings, data, meta: pack.meta };
 }
 
 const run = (dir) => {
-  const { errors, warnings, data } = checkPack(dir);
+  const { errors, warnings, data, meta } = checkPack(dir);
   const id = path.basename(dir);
   for (const w of warnings) console.log(`  提示 ${id}：${w}`);
   if (errors.length) { console.log(`✗ ${id}：${errors.length} 处问题`); for (const e of errors) console.log(`  ${e}`); return null; }
   console.log(`✓ ${id}：${data.cities.length} 城（新 ${data.cities.length - base.cities.length}），${data.factions.filter((f) => !f.placeholder).length} 个势力，${data.officers.length} 名武将`);
-  return data.pack;
+  return data.pack && { ...data.pack, featured: meta?.featured === true };
 };
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
@@ -106,7 +114,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const ids = fs.existsSync(MODS) ? fs.readdirSync(MODS).filter((f) => fs.statSync(path.join(MODS, f)).isDirectory()).sort() : [];
     const ok = ids.map((id) => [id, run(path.join(MODS, id))]);
     if (args.includes('--index')) {
-      const list = ok.filter(([, p]) => p).map(([id, p]) => ({ id, name: p.name, version: p.version, author: p.author }));
+      const list = ok.filter(([, p]) => p).map(([id, p]) => ({ id, name: p.name, version: p.version, author: p.author, ...(p.featured ? { featured: true } : {}) }));
       fs.writeFileSync(path.join(MODS, 'index.json'), `${JSON.stringify(list, null, 2)}\n`);
       console.log(`mods/index.json：${list.length} 个数据包`);
     }

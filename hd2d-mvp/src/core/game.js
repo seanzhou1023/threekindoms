@@ -49,11 +49,11 @@ export const cityOrigName = (cid) => { const c = D.cities[cid]; return !c.mod &&
 export const placeNamePairs = () => D.cities.filter((c) => c.hist != null && !c.mod).map((c) => [c.orig ?? c.name, c.hist]);
 // Play on a data pack (mods/<id>/, core/pack.js): merged over the unchanged base data, so nothing of an earlier pack or of a
 // session's 阿会喃 copies stays behind. Returns the problems found; on any, the data is left as it was.
-export async function usePack(id, { regions, fetchJson = fetchOptional } = {}) {
+export async function usePack(id, { regions, cast = {}, fetchJson = fetchOptional } = {}) {
   if (!BASE) throw Error('loadData first');
   const { pack, errors } = await readPack(id, fetchJson);
   if (errors.length) return errors;
-  const { data: merged, errors: bad } = mergePack(BASE, pack, { regions });
+  const { data: merged, errors: bad } = mergePack(BASE, pack, { regions, cast });
   if (bad.length) return bad;
   D = merged; nameCities(); return [];
 }
@@ -66,8 +66,12 @@ export async function loadWithPack(search = globalThis.location?.search ?? '') {
   let id = new URLSearchParams(search).get('pack');
   if (id == null) { try { id = localStorage.getItem(PACK_CHOICE); } catch {} }
   if (!id || id === 'none') return { pack: null, errors: [] };
-  const errors = await usePack(id, { regions: await loadRegions() });
+  const errors = await usePack(id, { regions: await loadRegions(), cast: await loadCast() });
   return { pack: id, errors };
+}
+// The painted cast beyond the original 237 a pack's officer may wear (core/pack.js `art`): assets/ai/cast.json, { name: art id }.
+export async function loadCast() {
+  try { return (await fetchOptional('assets/ai/cast.json')) ?? {}; } catch { return {}; }
 }
 // The official extension regions that are open to packs (design §5.5): assets/ai/sandtable/regions/index.json, { name: { lon, lat } }.
 export async function loadRegions() {

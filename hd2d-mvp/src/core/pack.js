@@ -49,10 +49,17 @@ export const OFFICER_NUM = { hp: [1, 100], war: [1, 100], int: [1, 100], loyalty
   weapon: [0, 23], armor: [0, 7], level: [1, 8], year: [189, 300], death: [189, 400] };
 const CITY_ADD = new Set(['name', 'lon', 'lat', 'seat', 'tier', 'style', 'like', 'calamity', 'faction', 'search', ...Object.keys(CITY_NUM), 'facilities', 'rice_rate', 'shop', 'field_shop', 'ai_shop', 'note']);
 const CITY_EDIT = new Set(['city', 'faction', ...Object.keys(CITY_NUM), 'note']);
-const OFFICER_ADD = new Set(['name', 'like', 'look', 'troops', 'city', 'appear', 'faction', 'army', ...Object.keys(OFFICER_NUM), 'note']);
+const OFFICER_ADD = new Set(['name', 'like', 'art', 'look', 'troops', 'city', 'appear', 'faction', 'army', ...Object.keys(OFFICER_NUM), 'note']);
 const OFFICER_EDIT = new Set(['officer', 'city', 'troops', ...Object.keys(OFFICER_NUM), 'army', 'note']);
 const FACTION_ADD = new Set(['name', 'ruler', 'like', 'colors', 'troops', 'succession', 'join', 'prefer', 'note']);
-const META = new Set(['id', 'name', 'version', 'author', 'game', 'regions', 'description']);
+const META = new Set(['id', 'name', 'version', 'author', 'game', 'regions', 'description', 'featured']);
+// The painted cast beyond the original 237 (assets/ai/cast.json, { name: art id }): officers of no 1992 roster who have a portrait and
+// the four expression busts of their own, under art ids from FIRST_CAST_ART in assets/ai/portraits/ and faces/ (indexed there like the
+// originals', so src/artset.js loads them with the rest). A new officer wears one with `art` instead of borrowing a `like` officer's.
+export const FIRST_CAST_ART = 1000;
+// The numbers a new officer with his own `art` and no `like` must give; the rest default to a fresh recruit's (OFFICER_DEFAULT).
+export const OFFICER_NEED = ['hp', 'war', 'int', 'loyalty', 'virtue'];
+const OFFICER_DEFAULT = { exp: 0, soldiers: 0, weapon: 0, armor: 0, level: 1, army: '平' };
 
 // The longitude and latitude a seat may take: the original board (src/worldmap.js LON0…LAT1), or a declared region's box.
 export const BASE_BOX = { lon: [97.5, 125], lat: [20, 43] };
@@ -82,6 +89,7 @@ export function mergePack(base, pack, opts = {}) {
   if (meta.author != null && !SAFE_TEXT.test(meta.author)) err('pack.json', 'author 含不允许的字符');
   if (meta.description != null && !SAFE_TEXT.test(meta.description)) err('pack.json', 'description 含不允许的字符或超过 200 字');
   if (meta.game !== PACK_FORMAT) err('pack.json', `game 应为 ${PACK_FORMAT}（本体数据包格式版本）`);
+  if (meta.featured != null && typeof meta.featured !== 'boolean') err('pack.json', 'featured 应为 true 或 false（true：标题画面总显示「数据包」按钮）');
   const regions = meta.regions ?? [];
   if (!Array.isArray(regions) || regions.some((r) => typeof r !== 'string')) err('pack.json', 'regions 应为地块名的数组');
   else for (const r of regions) if (!opts.regions?.[r]) err('pack.json', `regions 里的「${r}」不是已开放的官方扩展地块`);
@@ -180,13 +188,25 @@ export function mergePack(base, pack, opts = {}) {
     });
   }
 
-  // New officers into the data: everything not given is the `like` officer's (art included).
+  // New officers into the data: everything not given is the `like` officer's (art included), or, for one with his own painted
+  // `art` from the cast (opts.cast) and no `like`, a fresh recruit's.
+  const cast = isObj(opts.cast) ? opts.cast : {};
+  const castIds = new Set(Object.values(cast).filter((v) => Number.isInteger(v) && v >= FIRST_CAST_ART));
+  const castRef = (where, v) => {
+    const id = typeof v === 'string' ? cast[v] : v;
+    if (Number.isInteger(id) && castIds.has(id)) return id;
+    err(where, `art「${v}」不在扩展立绘名录（assets/ai/cast.json）里：写名录里的名字，或不写 art 而用 like 借原版武将的美术`);
+    return null;
+  };
   newOfficers.forEach((o, i) => {
     const id = nOfficers + i, where = `officers.json add[${i}]${o?.name ? ` ${o.name}` : ''}`;
     if (!o) { d.officers.push({ ...structuredClone(base.officers[0]), id, name: `#${id}`, art: 0 }); return; }
     nums(where, o, OFFICER_NUM);
-    const like = o.like == null ? (err(where, 'like 必填：借用哪个原版武将的整套美术'), 0) : (officerRef(where, o.like, true) ?? 0);
-    const L = base.officers[like], appear = o.appear ?? 'initial';
+    const art = o.art == null ? null : castRef(where, o.art);
+    if (o.like == null && o.art == null) err(where, 'like 必填：借用哪个原版武将的整套美术（有自己的立绘时写 art）');
+    if (o.like == null && o.art != null) for (const k of OFFICER_NEED) if (o[k] === undefined) err(where, `没有 like 时 ${k} 必填`);
+    const like = o.like == null ? null : officerRef(where, o.like, true);
+    const L = like == null ? { ...OFFICER_DEFAULT, death: (o.year ?? 189) + 40 } : base.officers[like], appear = o.appear ?? 'initial';
     if (!['initial', 'search', 'join'].includes(appear)) err(where, 'appear 只能是 initial（开局在城中）、search（搜索出现）、join（自动出仕）');
     if (o.army != null && !['平', '山', '水'].includes(o.army)) err(where, 'army 只能是 平、山、水');
     if (o.look != null && !Object.hasOwn(HEROINE_LOOKS, o.look)) err(where, `look ${JSON.stringify(o.look)} 不认识，可写 ${Object.keys(HEROINE_LOOKS).map((k) => `"${k}"`).join(' / ')}`);
@@ -195,8 +215,9 @@ export function mergePack(base, pack, opts = {}) {
       id, name: o.name, jp: o.name, hp: pick('hp'), war: pick('war'), int: pick('int'), loyalty: pick('loyalty'), virtue: pick('virtue'), exp: pick('exp'),
       soldiers: pick('soldiers'), weapon: pick('weapon'), armor: pick('armor'), level: pick('level'), army: pick('army'),
       appear: { initial: 'initial', search: 'search_city', join: 'automatic_faction' }[appear] ?? 'initial',
-      year: o.year ?? 189, city: null, faction: null, death: pick('death'), portrait: L.portrait, profile: L.profile, art: L.art ?? like, mod: true,
+      year: o.year ?? 189, city: null, faction: null, death: pick('death'), art: art ?? L.art ?? like ?? 0, mod: true,
     };
+    if (like != null) { rec.portrait = L.portrait; rec.profile = L.profile; }
     if (Object.hasOwn(HEROINE_LOOKS, o.look ?? '')) rec.look = o.look; // looks only: no rule reads it
     checkTroops(where, o.troops); if (isObj(o.troops)) rec.troops = { ...o.troops }; // the squads he leads, looks only too
     if (rec.death < rec.year) err(where, `death（${rec.death}）早于登场年 year（${rec.year}）`);
