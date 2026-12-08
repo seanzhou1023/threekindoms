@@ -60,11 +60,12 @@ const optional = (p) => p.catch(() => null);
 // The data pack in play (core/pack.js, ?pack= or the title screen's choice): { pack, errors }, errors when it would not load.
 let packLoad = null;
 // Officers' pictures (src/artset.js): the shipped set, or the player's 旧版立绘包 in the desktop window when chosen.
-const [D, files, , titleArt, officerList, duelList, marchList, troopList] = await Promise.all([
+const [D, files, , titleArt, officerList, duelList, marchList, troopList, packList] = await Promise.all([
   G.loadWithPack().then((r) => { packLoad = r; return G.data(); }), loadManifest(), loadArt({ desk: !!window.desktop || nativeApp() }),
   fetch('assets/ai/title.webp', { method: 'HEAD' }).then((r) => r.ok, () => false),
   optional(json('assets/ai/sprites/officers/index.json')), optional(json('assets/ai/sprites/duel/index.json')),
   optional(json('assets/ai/sprites/march/index.json')), optional(json('assets/ai/sprites/troops/index.json')),
+  optional(json('mods/index.json')), // the packs the title's 数据包 offers (packMenu: a featured one shows the button)
 ]);
 if (titleArt) files.titleArt = 'assets/ai/title.webp';
 const T = terrainTextures();
@@ -1709,7 +1710,9 @@ async function pendingLoad() {
 // 数据包 (docs/战略地图数据包扩展设计_2026-11-17.md): the title's choice, from the packs mods/index.json lists (tools/check_pack.mjs
 // --index); it holds for this browser until changed and takes a fresh page, as the boards and rules are built from it at boot.
 // ?pack=<id> on the address wins over it, so the choice drops that parameter.
-const packMenu = () => !!G.data().pack || new URLSearchParams(location.search).has('packs');
+// The button shows with ?packs, while a pack is on (so it can be turned off), or when a shipped pack is featured (pack.json
+// "featured": true, as 群英荟萃 is): the rest of 数据包 is still exploration.
+const packMenu = () => !!G.data().pack || new URLSearchParams(location.search).has('packs') || (Array.isArray(packList) && packList.some((p) => p?.featured === true));
 async function pickPack() {
   let list = [];
   try { const r = await fetch('mods/index.json', { cache: 'no-store' }); if (r.ok) list = await r.json(); } catch {}
@@ -1769,7 +1772,7 @@ async function title() {
         begin(pick.record, true);
       } }, '读取记录') : null,
       h('button', { class: 'btn', onclick: () => { audio.unlock(); setup(); } }, '新的征程'),
-      // 数据包 is still exploration (not in 0.3.7's notes): the button shows only with ?packs, or while a pack is on so it can be turned off.
+      // 数据包 is still exploration (not in 0.3.7's notes): the button shows only with ?packs, while a pack is on, or for a featured pack (packMenu).
       packMenu() ? h('button', { class: 'btn', onclick: () => { audio.unlock(); pickPack(); } }, '数据包', h('small', {}, G.data().pack ? `${G.data().pack.name} · ${G.data().pack.version}` : '本体')) : null,
       shellQuit() ? h('button', { class: 'btn', onclick: () => quitGame() }, '退出游戏') : null],
     footnote: [h('p', { class: 'free' }, ['本游戏免费发布，', '仅供爱好者交流，', '请勿付费购买'].map((t) => h('span', {}, t))),

@@ -1,5 +1,12 @@
 [
   {
+    "id": "qunying",
+    "name": "群英荟萃",
+    "version": "1.0.0",
+    "author": "三国 HD-2D",
+    "featured": true
+  },
+  {
     "id": "sample-cities",
     "name": "加城样例",
     "version": "1.0.0",

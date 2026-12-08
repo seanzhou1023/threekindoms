@@ -7,6 +7,9 @@ import { setupWar } from '../src/core/warcore.js';
 import { Field } from '../src/core/field.js';
 import { startGame, skipIntro } from './game.mjs';
 G.setData(JSON.parse(readFileSync(new URL('../data/game-data.json', import.meta.url))));
+// A shipped pack marked featured (群英荟萃) puts 数据包 on the title for everyone (app.js packMenu).
+const PACKS = JSON.parse(readFileSync(new URL('../mods/index.json', import.meta.url)));
+const featured = PACKS.some((p) => p.featured === true);
 let game;
 const layouts = [];
 before(async () => { game = await startGame(); });
@@ -34,8 +37,8 @@ for (const count of [0, 1, 2]) for (const held of [false, true]) test(`${count} 
     await skipIntro(page);
     await page.waitForFunction(() => !!document.querySelector('.tt-menu')?.style.top);
     await page.evaluate(() => document.fonts.ready);
-    // 新的征程 always (数据包 only with ?packs); 继续, 读取 and 继续战斗 as the records allow.
-    assert.equal(await page.locator('.tt-menu > button').count(), 1 + (count > 0 ? 1 : 0) + (count > 1 ? 1 : 0) + (held ? 1 : 0));
+    // 新的征程 always (数据包 with ?packs or a featured pack); 继续, 读取 and 继续战斗 as the records allow.
+    assert.equal(await page.locator('.tt-menu > button').count(), 1 + (featured ? 1 : 0) + (count > 0 ? 1 : 0) + (count > 1 ? 1 : 0) + (held ? 1 : 0));
     const issues = [], check = (ok, message) => { if (!ok) issues.push(message); };
     for (const [width, height] of sizes) {
       await page.setViewportSize({ width, height });
@@ -69,15 +72,20 @@ for (const count of [0, 1, 2]) for (const held of [false, true]) test(`${count} 
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });
-// 数据包 is exploration: hidden on the title unless the address asks for it with ?packs.
-test('the 数据包 button shows only with ?packs', async () => {
-  for (const [query, shown] of [['', false], ['&packs', true]]) {
-    const page = await game.open(query, { setup: ctx => ctx.addInitScript(() => sessionStorage.setItem('hd2d-title-seen', '1')) });
+// 数据包 is exploration: hidden on the title unless the address asks for it with ?packs, or a shipped pack is featured.
+test('the 数据包 button shows with ?packs or a featured pack', async () => {
+  const unfeatured = PACKS.map(({ featured: _, ...p }) => p);
+  for (const [query, list, shown] of [['', unfeatured, false], ['&packs', unfeatured, true], ['', PACKS, featured]]) {
+    const page = await game.open(query, { setup: async (ctx) => {
+      await ctx.addInitScript(() => sessionStorage.setItem('hd2d-title-seen', '1'));
+      await ctx.route(/\/mods\/index\.json$/, (r) => r.fulfill({ body: JSON.stringify(list), contentType: 'application/json' }));
+    } });
     try {
       await skipIntro(page);
       await page.waitForSelector('.tt-menu > button');
-      assert.equal(await page.locator('.tt-menu > button', { hasText: '数据包' }).count(), shown ? 1 : 0, `query '${query}'`);
+      assert.equal(await page.locator('.tt-menu > button', { hasText: '数据包' }).count(), shown ? 1 : 0, `query '${query}', ${list === PACKS ? 'shipped' : 'no featured'} list`);
       assert.deepEqual(page.errors, []);
     } finally { await page.close(); }
   }
+  assert.equal(featured, true, '群英荟萃 is featured (mods/qunying/pack.json)');
 });
