@@ -280,9 +280,13 @@ test('empty cities collect tax like any other, as the original', () => {
 });
 
 // Five idle-player years of the seven original runs (analysis/pacing-original.json, tools/pace_rules.mjs): the median
-// number of empty cities the AI takes over 10 seeds stays within two of the original's. Before the fix (no income in
+// number of empty cities the AI takes over 40 seeds stays within two of the original's. Before the fix (no income in
 // empty cities, independent dispatch draws) 袁绍's run took 4 against 9, the two 刘备 level-2 runs 5 against 8 and 9.
+// 40 seeds, not 10: a run's count spreads from 1 to 11, and the median of 10 moved by one with any change that shifts a
+// single game (the 刘备 level-2 runs' mean over seeds 1–10 is 6.0, over 80 seeds 7.3), so a sound change could fail
+// it (the 防灾 scaling, PR #8: 6 against 9 on seeds 1–10, 8 on 40 seeds as without it).
 test('the AI takes about as many empty cities as the original in five years', async () => {
+  const SEEDS = 40;
   G.setData(original);
   // The seven runs' empty cities taken (空城占领 in analysis/pacing-original.json's rules), copied here because the
   // research folder is not part of the open-source mirror.
@@ -292,7 +296,7 @@ test('the AI takes about as many empty cities as the original in five years', as
   const { resolveWar } = await import('../src/core/warcore.js'), { Field } = await import('../src/core/field.js');
   for (const o of runs) {
     const taken = [];
-    for (let seed = 1; seed <= 10; seed++) {
+    for (let seed = 1; seed <= SEEDS; seed++) {
       const g = G.newGame(o.player, o.level, seed);
       let n = 0, prev = null;
       const io = {
@@ -309,7 +313,7 @@ test('the AI takes about as many empty cities as the original in five years', as
       await G.run(g, io); taken.push(n);
     }
     taken.sort((a, b) => a - b);
-    const med = taken[5], want = o.changes.空城占领;
+    const med = taken[SEEDS / 2], want = o.changes.空城占领;
     assert.ok(med >= want - 2, `${o.run}: AI took ${med} empty cities (median of 10), the original ${want}`);
   }
 });
